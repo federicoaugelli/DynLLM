@@ -26,7 +26,7 @@ def test_decision_command_has_no_pooling_flags(tmp_path: Path) -> None:
 
     cmd = backend._build_command(model, 9101, tmp_path)
 
-    assert cmd[0] == "llama-server"
+    assert Path(cmd[0]).name == "llama-server"
     assert cmd[cmd.index("--model") + 1] == str(model.path)
     assert cmd[cmd.index("--alias") + 1] == "clef"
     assert "--embedding" not in cmd
@@ -85,7 +85,7 @@ def test_decision_accepted_by_llamacpp_backend() -> None:
     assert model.model_type == ModelType.decision
 
 
-def test_mmproj_and_extra_args_rejected_for_non_llamacpp() -> None:
+def test_mmproj_rejected_and_extra_args_accepted_for_openvino() -> None:
     with pytest.raises(ValueError, match="mmproj"):
         ModelConfig(
             name="bad",
@@ -96,12 +96,12 @@ def test_mmproj_and_extra_args_rejected_for_non_llamacpp() -> None:
             mmproj=Path("/models/proj.gguf"),
         )
 
-    with pytest.raises(ValueError, match="extra_args"):
-        ModelConfig(
-            name="bad",
-            path=Path("/models/ov"),
-            backend=BackendType.openvino,
-            model_type=ModelType.llm,
-            vram_mb=1024,
-            extra_args=["--batch-size", "2048"],
-        )
+    model = ModelConfig(
+        name="ok",
+        path=Path("/models/ov"),
+        backend=BackendType.openvino,
+        model_type=ModelType.llm,
+        vram_mb=1024,
+        extra_args=["--allowed_media_domains", "all"],
+    )
+    assert model.extra_args == ["--allowed_media_domains", "all"]

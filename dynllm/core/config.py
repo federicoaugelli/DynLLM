@@ -177,6 +177,21 @@ class ModelConfig(BaseModel):
     ovms_shape: Optional[str] = None
     """Optional shape hint for OVMS (e.g. 'auto'). OpenVINO only."""
 
+    ovms_binary: Optional[str] = None
+    """
+    Per-model OVMS executable override. OpenVINO only.
+
+    Useful when one model needs a different OVMS/OpenVINO release than the
+    deployment default (e.g. a weekly build for a newly supported model).
+    """
+
+    ovms_env: dict[str, str] = Field(default_factory=dict)
+    """
+    Extra environment variables for this model's OVMS subprocess. OpenVINO only.
+
+    Example: ``OVMS_MEDIA_URL_ALLOW_REDIRECTS: "1"``.
+    """
+
     # --- transformers specific ---
     device: str = "auto"
     """Transformers device ('auto', 'cpu', 'cuda', 'xpu')."""
@@ -375,6 +390,23 @@ class ModelConfig(BaseModel):
             return None
         return Path(str(v)).expanduser()
 
+    @field_validator("ovms_binary", mode="before")
+    @classmethod
+    def normalize_ovms_binary(cls, v: object) -> Optional[str]:
+        if v is None:
+            return None
+        value = str(v).strip()
+        return value or None
+
+    @field_validator("ovms_env", mode="before")
+    @classmethod
+    def normalize_ovms_env(cls, v: object) -> dict[str, str]:
+        if v is None:
+            return {}
+        if not isinstance(v, dict):
+            raise ValueError("ovms_env must be a mapping of environment variables")
+        return {str(key): str(value) for key, value in v.items()}
+
     @field_validator("target_device")
     @classmethod
     def normalize_target_device(cls, v: str) -> str:
@@ -480,12 +512,23 @@ class ModelConfig(BaseModel):
             if self.mmproj is not None:
                 raise ValueError("mmproj is only supported for backend=llamacpp")
 
-        if self.backend not in (BackendType.llamacpp, BackendType.neutronstar):
+        if self.backend not in (
+            BackendType.llamacpp,
+            BackendType.neutronstar,
+            BackendType.openvino,
+        ):
             if self.extra_args:
                 raise ValueError(
-                    "extra_args is only supported for backend=llamacpp and "
-                    "backend=neutronstar"
+                    "extra_args is only supported for backend=llamacpp, "
+                    "backend=neutronstar, and backend=openvino"
                 )
+
+        if self.backend != BackendType.openvino and (
+            self.ovms_binary is not None or self.ovms_env
+        ):
+            raise ValueError(
+                "ovms_binary and ovms_env are only supported for backend=openvino"
+            )
 
         if self.backend != BackendType.neutronstar and (
             self.ns_max_seq is not None or self.ns_env

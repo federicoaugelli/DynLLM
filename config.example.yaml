@@ -116,6 +116,12 @@ auto_install: true
 #
 # OpenVINO extra fields:
 #   ovms_shape    – optional shape hint (e.g. "auto")
+#   ovms_binary   – per-model OVMS executable override (e.g. a newer
+#                   release for one model); defaults to backend.ovms_binary
+#   ovms_env      – extra environment variables for the OVMS subprocess
+#                   (e.g. {ATTENTION_BACKEND: "SDPA"})
+#   extra_args    – extra raw OVMS arguments (list), e.g.
+#                   ["--allowed_media_domains", "github.com"]
 #
 # OpenVINO LLM extra fields (tool calling / reasoning):
 #   tool_parser                   – parser for tool call extraction

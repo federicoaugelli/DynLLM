@@ -12,7 +12,7 @@ tight, and unloads idle models after a configurable timeout.
 
 ## Features
 
-- **OpenAI-compatible API** – `/v1/chat/completions`, `/v1/completions`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/audio/speech`, `/v1/images/generations`, `/v1/embeddings`, `/v1/rerank`, `/v1/systemone`, `/v1/models`
+- **OpenAI-compatible API** – `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/audio/speech`, `/v1/images/generations`, `/v1/embeddings`, `/v1/rerank`, `/v1/systemone`, `/v1/models`
 - **litellm guardrail API** – `/beta/litellm_basic_guardrail_api` for PII masking via the in-process privacy filter
 - **Dynamic loading** – models are started on first request and stopped when idle
 - **VRAM budgeting** – LIFO eviction keeps total GPU memory within a configured limit
@@ -111,8 +111,10 @@ Copy `config.example.yaml` to `config.yaml` and adjust as needed.
 | `n_gpu_layers` | no | llama.cpp only – GPU layers (`-1` = all). Default: `-1` |
 | `context_size` | no | llama.cpp only – context window size. Default: `4096` |
 | `mmproj` | no | llama.cpp only – path to a multimodal projector GGUF (`--mmproj`); needed for vision/audio decision models such as Clef |
-| `extra_args` | no | llama.cpp / NeutronStar only – extra raw backend-server arguments as a list (e.g. `["--batch-size", "2048"]`) |
+| `extra_args` | no | llama.cpp / NeutronStar / OpenVINO – extra raw backend-server arguments as a list (e.g. `["--batch-size", "2048"]`) |
 | `ovms_shape` | no | OpenVINO only – shape hint (e.g. `"auto"`) |
+| `ovms_binary` | no | OpenVINO only – per-model OVMS executable override (e.g. a newer OVMS release for one model) |
+| `ovms_env` | no | OpenVINO only – extra environment variables for the OVMS subprocess (e.g. `{ATTENTION_BACKEND: "SDPA"}`) |
 | `device` | no | transformers / laya – execution device (`auto`, `cpu`, `cuda`, `xpu`, `mps`). Laya defaults to `cpu` |
 | `dtype` | no | transformers only – load dtype (`auto`, `float16`, `bfloat16`, `float32`) |
 | `quantization` | no | transformers only – `none`, `bnb-4bit`, or `bnb-8bit` for bitsandbytes quantization |
@@ -283,6 +285,12 @@ curl http://localhost:8000/v1/chat/completions \
     "messages": [{"role": "user", "content": "Hello!"}]
   }'
 ```
+
+### `POST /v1/responses`
+
+OpenAI-compatible Responses API, proxied only for OpenVINO models and served
+under OVMS `/v3/responses`. Supports streaming, including the streaming audio
+events used by any-to-any models such as LFM3-Omni.
 
 ### `POST /v1/completions`
 
@@ -461,7 +469,7 @@ curl -X POST http://localhost:8000/admin/models/unload \
 
 ### Load on demand
 
-When a request arrives for any configured endpoint (`/v1/chat/completions`, `/v1/completions`, `/v1/audio/*`, `/v1/images/generations`, `/v1/embeddings`, `/v1/rerank`, `/v1/systemone`, `/v2/models/*`):
+When a request arrives for any configured endpoint (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/audio/*`, `/v1/images/generations`, `/v1/embeddings`, `/v1/rerank`, `/v1/systemone`, `/v2/models/*`):
 1. DynLLM looks up the model in the config by name.
 2. If not loaded: checks whether enough VRAM is free.
 3. If not enough VRAM: evicts models in **LIFO order** (most recently loaded first),
@@ -553,6 +561,7 @@ lines in `systemd/dynllm.service`.
 - Serves **OpenVINO IR** model directories only (not GGUF).
 - One `ovms` process per loaded model.
 - gRPC is disabled (`--port 0`); only the REST API is used.
+- `ovms_binary` overrides the backend-wide executable for one model, `ovms_env` adds environment variables (e.g. `ATTENTION_BACKEND=SDPA`), and `extra_args` appends raw OVMS flags (e.g. `--allowed_media_domains`).
 - How each `model_type` is started:
   - `llm` – OVMS **task mode** (`--task text_generation`) and exposes the OpenAI-compatible `/v3/` endpoints (`/v3/chat/completions`, `/v3/completions`). Tool-calling, reasoning, speculative decoding, KV-cache and batching options are passed as OVMS flags (see `tool_parser`, `reasoning_parser`, `enable_tool_guided_generation`, `draft_model`, `kv_cache_precision`, `cache_size`, `enable_prefix_caching`, `max_num_seqs`, `max_num_batched_tokens`, `dynamic_split_fuse`, `model_distribution_policy`).
   - `embedding` / `rerank` – standard single-model OVMS config flow (KServe v2 model registration) with the OpenAI-compatible `/v3/embeddings` and `/v1/rerank` endpoints.

@@ -65,6 +65,19 @@ class ChatCompletionRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Responses API (/v1/responses)
+# ---------------------------------------------------------------------------
+
+
+class ResponsesRequest(BaseModel):
+    model: str
+    input: Union[str, list[Any], None] = None
+    stream: bool = False
+
+    model_config = {"extra": "allow"}
+
+
+# ---------------------------------------------------------------------------
 # Text completions (/v1/completions)
 # ---------------------------------------------------------------------------
 

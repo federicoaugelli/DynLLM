@@ -4,6 +4,7 @@ FastAPI router with OpenAI-compatible endpoints.
 Inference endpoints:
   GET  /v1/models
   POST /v1/chat/completions
+  POST /v1/responses
   POST /v1/completions
   POST /v1/audio/transcriptions
   POST /v1/audio/translations
@@ -46,6 +47,7 @@ from dynllm.api.schemas import (
     ModelStateResponse,
     ModelsResponse,
     RerankRequest,
+    ResponsesRequest,
     SpeechRequest,
     SystemOneRequest,
     UnloadRequest,
@@ -226,6 +228,33 @@ async def chat_completions(
         state=state,
         vram=vram,
         path=f"{_api_version(model_cfg)}/chat/completions",
+        stream=body.stream,
+    )
+
+
+@router.post("/v1/responses")
+async def responses(
+    request: Request,
+    body: ResponsesRequest,
+    settings: Settings = Depends(get_settings),
+    vram: VRAMManager = Depends(get_vram),
+    state: StateManager = Depends(get_state),
+) -> Response:
+    model_cfg = _require_model(settings, body.model, expected_types={ModelType.llm})
+    if model_cfg.backend != BackendType.openvino:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Model '{model_cfg.name}' uses the {model_cfg.backend.value} "
+                "backend; the Responses API is only proxied for OpenVINO models."
+            ),
+        )
+    return await _proxy_model_request(
+        request,
+        model_cfg=model_cfg,
+        state=state,
+        vram=vram,
+        path=f"{_api_version(model_cfg)}/responses",
         stream=body.stream,
     )
 

@@ -205,6 +205,49 @@ def test_non_llm_model_rejects_optimization_flags() -> None:
         )
 
 
+def test_per_model_binary_and_extra_args(tmp_path: Path) -> None:
+    backend = OpenVINOBackend(binary="ovms")
+    model = _llm_model(tmp_path, "omni")
+    model.ovms_binary = "/bin/true"
+    model.extra_args = ["--allowed_media_domains", "all"]
+
+    cmd = backend._build_command(model, 9101, tmp_path)
+
+    assert cmd[0] == "/bin/true"
+    assert cmd[-2:] == ["--allowed_media_domains", "all"]
+
+
+def test_per_model_env(tmp_path: Path) -> None:
+    backend = OpenVINOBackend(binary="ovms")
+    model = _llm_model(tmp_path, "omni")
+    model.ovms_env = {"OVMS_MEDIA_URL_ALLOW_REDIRECTS": "1"}
+
+    env = backend._build_env(model)
+
+    assert env is not None
+    assert env["OVMS_MEDIA_URL_ALLOW_REDIRECTS"] == "1"
+
+
+def test_per_model_binary_requires_openvino() -> None:
+    with pytest.raises(ValueError, match="ovms_binary"):
+        ModelConfig(
+            name="bad",
+            path=Path("/models/test"),
+            backend=BackendType.llamacpp,
+            vram_mb=1024,
+            ovms_binary="/bin/true",
+        )
+
+    with pytest.raises(ValueError, match="ovms_env"):
+        ModelConfig(
+            name="bad",
+            path=Path("/models/test"),
+            backend=BackendType.llamacpp,
+            vram_mb=1024,
+            ovms_env={"X": "1"},
+        )
+
+
 def test_probe_wav_is_one_second_silent_wav() -> None:
     wav = _probe_wav(duration_seconds=1.0)
     assert wav.startswith(b"RIFF")

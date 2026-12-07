@@ -15,8 +15,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import shutil
 import struct
 from pathlib import Path
+from typing import Optional
 
 import httpx
 
@@ -90,6 +93,36 @@ class OpenVINOBackend(SubprocessBackend):
     def _validate(self, model: ModelConfig) -> None:
         if not Path(model.path).exists():
             raise RuntimeError(f"Model path not found: {model.path}")
+        self._binary_for(model)
+
+    def _binary_for(self, model: ModelConfig) -> str:
+        """Return this model's OVMS executable, honouring ``ovms_binary``."""
+        if model.ovms_binary is None:
+            return self._binary
+
+        binary = model.ovms_binary
+        resolved = shutil.which(binary)
+        if resolved is None:
+            path = Path(binary).expanduser()
+            if path.is_file() and os.access(path, os.X_OK):
+                resolved = str(path)
+            elif path.is_file():
+                raise RuntimeError(
+                    f"OVMS binary for '{model.name}' exists but is not "
+                    f"executable: '{path}'."
+                )
+            else:
+                raise RuntimeError(
+                    f"OVMS binary for '{model.name}' not found: '{binary}'."
+                )
+        return resolved
+
+    def _build_env(self, model: ModelConfig) -> Optional[dict[str, str]]:
+        if not model.ovms_env:
+            return None
+        env = dict(os.environ)
+        env.update(model.ovms_env)
+        return env
 
     def _build_command(self, model: ModelConfig, port: int, workdir: Path) -> list[str]:
         model_path = Path(model.path)
@@ -125,13 +158,14 @@ class OpenVINOBackend(SubprocessBackend):
         config_file = workdir / "config.json"
         config_file.write_text(json.dumps(config, indent=2))
         return [
-            self._binary,
+            self._binary_for(model),
             "--config_path",
             str(config_file),
             "--rest_port",
             str(port),
             "--port",
             "0",
+            *model.extra_args,
         ]
 
     def _build_task_command(
@@ -142,7 +176,7 @@ class OpenVINOBackend(SubprocessBackend):
                 f"OpenVINO model '{model.name}' must point to a directory: {model_path}"
             )
         cmd = [
-            self._binary,
+            self._binary_for(model),
             "--rest_port",
             str(port),
             "--port",
@@ -157,6 +191,7 @@ class OpenVINOBackend(SubprocessBackend):
             task,
             "--target_device",
             model.target_device,
+            *model.extra_args,
         ]
 
         optional = [

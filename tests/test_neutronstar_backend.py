@@ -62,7 +62,7 @@ def test_command_flags(tmp_path: Path) -> None:
 
     cmd = backend._build_command(model, 9101, tmp_path)
 
-    assert cmd[0] == "ns-server"
+    assert Path(cmd[0]).name == "ns-server"
     assert cmd[cmd.index("--model") + 1] == str(model.path)
     assert cmd[cmd.index("--host") + 1] == "127.0.0.1"
     assert cmd[cmd.index("--port") + 1] == "9101"
