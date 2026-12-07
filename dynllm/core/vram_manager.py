@@ -165,7 +165,7 @@ class VRAMManager:
         while await self._free_vram() < required_mb:
             free = await self._free_vram()
             loaded = await self._state.get_loaded()
-            # A model that claims no VRAM (CPU-only Laya, a CPU TTS engine, …)
+            # A model that claims no VRAM (a CPU-only model, …)
             # cannot help free GPU memory.  Evicting it would only force a cold
             # reload later, so it is never a candidate.
             evictable = [

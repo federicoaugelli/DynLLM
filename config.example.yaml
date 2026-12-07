@@ -31,11 +31,9 @@ idle_timeout_seconds: 300
 # Uncomment only the backends you have installed.
 enabled_backends:
   - llamacpp           # serves GGUF models via llama-server
-  - openvino           # serves OpenVINO IR models via OVMS
-  # - tts             # in-process TTS engines (Qwen, Supertonic, …)
+  - openvino           # serves OpenVINO IR models via OVMS (LLM, ASR, TTS, image gen, CV)
   # - privacy_filter  # in-process PII masking via openai/privacy-filter (HF)
   # - neutronstar     # serves merged MoE GGUFs via NeutronStar ns-server (Intel Arc)
-  # - laya            # in-process Laya decision models (auto-enabled by the built-in below)
 
 # Backend binary configuration
 backend:
@@ -64,16 +62,6 @@ db_path: dynllm_state.db
 log_level: "info"   # debug | info | warning | error
 
 # ------------------------------------
-# Automatic dependency installation
-# ------------------------------------
-# Built-in in-process models (currently Laya) can install their Python
-# package on first startup if it is missing and torch is already present.
-# DynLLM never installs or replaces torch itself, so custom XPU/CUDA builds
-# are safe. Set to false for read-only, air-gapped or strictly managed
-# deployments.
-auto_install: true
-
-# ------------------------------------
 # Startup preload
 # ------------------------------------
 # Models listed here are loaded automatically when DynLLM starts.
@@ -88,12 +76,12 @@ auto_install: true
 # Each model has:
 #   name         – unique ID used in API requests (model field)
 #   path         – file (.gguf) or directory (OpenVINO IR) on disk
-#   backend      – "llamacpp", "openvino", "transformers", "tts",
-#                  "privacy_filter", "neutronstar", or "laya"
+#   backend      – "llamacpp", "openvino", "privacy_filter", or "neutronstar"
 #   model_type   – "llm", "decision", "transcription", "speech",
 #                  "embedding", "rerank", "classification",
 #                  "detection", "segmentation", "ocr",
 #                  "image_generation"
+#                  ("speech" is served by OpenVINO only)
 #   vram_mb      – estimated VRAM when loaded (used for eviction decisions)
 #   target_device – OpenVINO target device (CPU/GPU/NPU); defaults to CPU
 #
@@ -152,18 +140,6 @@ auto_install: true
 # OpenVINO LLM multi-device:
 #   model_distribution_policy – "TENSOR_PARALLEL" or "PIPELINE_PARALLEL"
 #                               for multi-socket/multi-GPU setups
-#
-# Transformers (Hugging Face) extra fields:
-#   device                – "auto", "cpu", "cuda", "xpu" (default: auto)
-#   dtype                 – "auto", "float16", "bfloat16", "float32" (default: auto)
-#   quantization          – "none", "bnb-4bit", "bnb-8bit" (default: none; LLM only)
-#   trust_remote_code     – allow custom HF model code (true/false, default: false)
-#   compile_model         – enable torch.compile (true/false, default: false)
-#   continuous_batching   – enable continuous batching (true/false, default: false)
-#   attn_implementation   – "auto", "eager", "sdpa", "flash_attention_2",
-#                           "flash_attention_3", "flex_attention"
-#   model_timeout         – idle timeout inside the backend (seconds)
-#   revision              – HF model revision (e.g. "main")
 #
 # Per-model idle timeout (optional):
 #   unload_time   – seconds of inactivity before auto-unload.
@@ -250,61 +226,33 @@ models:
     tool_parser: phi4
     enable_tool_guided_generation: true
 
+  # --- ASR: Whisper via OVMS (speech2text task) ---
+  # Download the preconverted OpenVINO IR repo, e.g.:
+  #   hf download OpenVINO/whisper-large-v3-int8-ov \
+  #     --local-dir /mnt/models/openvino/whisper-large-v3-int8-ov
+  # Exposed via /v1/audio/transcriptions and /v1/audio/translations.
   - name: "whisper-large-v3-ov"
-    path: "/mnt/models/openvino/whisper-large-v3-ov"
+    path: "/mnt/models/openvino/whisper-large-v3-int8-ov"
     backend: openvino
     model_type: transcription
     target_device: CPU
     vram_mb: 0
 
-  # --- TTS engines (in-process, supports GPU) ---
-  # These use the 'tts' backend which loads the model in-process.
-  # Each 'tts_engine' maps to a specific Python package.
-  #
-  #   Qwen3-TTS:
-  #     uv pip install qwen-tts soundfile
-  #     The 'path' is the Hugging Face model ID or local directory.
-  - name: "qwen3-tts"
-    path: "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
-    backend: tts
+  # --- TTS: Kokoro via OVMS (text2speech task) ---
+  # Requires an OVMS build with Kokoro support (2026.3+ / weekly) and the
+  # preconverted OpenVINO IR repo:
+  #   hf download OpenVINO/Kokoro-82M-int8-ov \
+  #     --local-dir /mnt/models/openvino/Kokoro-82M-int8-ov
+  # Exposed via POST /v1/audio/speech (endpoint /v3/audio/speech on OVMS).
+  # Voice names come from the model's voices/ directory (e.g. af_alloy).
+  # OVMS defaults to --model_type kokoro; use extra_args to override.
+  - name: "kokoro-ov"
+    path: "/mnt/models/openvino/Kokoro-82M-int8-ov"
+    backend: openvino
     model_type: speech
-    tts_engine: qwen
-    target_device: xpu
-    vram_mb: 3000
-
-  #   Supertonic:
-  #     uv pip install supertonic soundfile
-  #     'path' is ignored; models are auto-downloaded.
-  - name: "supertonic"
-    path: ""
-    backend: tts
-    model_type: speech
-    tts_engine: supertonic
-    target_device: xpu
-    vram_mb: 2000
-
-  # --- Built-in Laya decision model (in-process, CPU-friendly) ---
-  # Laya answers typed questions (choice / score / noul) over a state via
-  # POST /v1/systemone. It is not a chat model. It is a built-in: no backend,
-  # path or binary needs to be declared. DynLLM enables the backend
-  # automatically, installs the 'laya' package if needed and torch is already
-  # present (auto_install), and downloads the checkpoint on first use unless
-  # preloading is enabled.
-  #
-  # Official checkpoints are fp16 (421M / 322M params). On CPU Laya runs in
-  # fp32 (~1.7 GB RAM for English, ~1.3 GB for multilingual); on CUDA/MPS it
-  # autocasts fp16/bf16. Use laya_max_loaded: 1 to keep a single checkpoint
-  # resident on memory-constrained hosts.
-  - name: "laya"
-    # builtin: laya            # inferred from the name; set it to use another name
-    device: cpu                # auto | cpu | cuda | xpu | mps
-    # vram_mb: 2048            # required >0 when device is cuda/xpu/auto
-    # laya_model: english      # pin a checkpoint; omit for automatic routing
-    # laya_preload: true       # default false: first request loads the checkpoint
-    # laya_preload_models: ["english", "multilingual"]
-    # laya_max_loaded: 2
-    # laya_default_model: multilingual
-    # unload_time: -1          # built-in default: keep resident
+    target_device: CPU
+    vram_mb: 0
+    # extra_args: ["--model_type", "kokoro"]
 
   # --- Privacy filter (in-process, Hugging Face token-classification) ---
   # Used by litellm's Generic Guardrail API for PII masking in prompts.

@@ -26,13 +26,11 @@ Management endpoints (non-standard):
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, Response
 
 from dynllm.api.proxy import forward_request, forward_streaming_request
@@ -52,9 +50,7 @@ from dynllm.api.schemas import (
     SystemOneRequest,
     UnloadRequest,
 )
-from dynllm.backends.laya import LayaBackend
 from dynllm.backends.privacy_filter import PrivacyFilterBackend
-from dynllm.backends.tts import TTSBackend
 from dynllm.core.config import BackendType, ModelConfig, ModelType, Settings
 from dynllm.core.vram_manager import VRAMManager
 from dynllm.db.manager import StateManager
@@ -66,12 +62,6 @@ router = APIRouter()
 _MULTIPART_MODEL_RE = re.compile(
     rb'name="model"\r\n\r\n(?P<model>[^\r\n]+)', re.IGNORECASE
 )
-_MEDIA_TYPES = {
-    "wav": "audio/wav",
-    "mp3": "audio/mpeg",
-    "opus": "audio/opus",
-    "flac": "audio/flac",
-}
 
 
 # ---------------------------------------------------------------------------
@@ -125,36 +115,6 @@ async def _ensure_loaded(model_cfg: ModelConfig, vram: VRAMManager) -> int:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-def _backend_request_model(model_cfg: ModelConfig) -> str:
-    if model_cfg.backend == BackendType.transformers:
-        return str(model_cfg.path)
-    return model_cfg.name
-
-
-def _rewrite_backend_model(
-    raw_body: bytes, model_cfg: ModelConfig, content_type: str
-) -> bytes:
-    backend_model = _backend_request_model(model_cfg)
-    if backend_model == model_cfg.name:
-        return raw_body
-
-    if "application/json" in content_type:
-        payload = json.loads(raw_body.decode("utf-8"))
-        payload["model"] = backend_model
-        return json.dumps(payload).encode("utf-8")
-
-    if "multipart/form-data" in content_type:
-        return _MULTIPART_MODEL_RE.sub(
-            lambda match: match.group(0).replace(
-                match.group("model"), backend_model.encode("utf-8")
-            ),
-            raw_body,
-            count=1,
-        )
-
-    return raw_body
-
-
 async def _proxy_model_request(
     request: Request,
     *,
@@ -168,15 +128,12 @@ async def _proxy_model_request(
     port = await _ensure_loaded(model_cfg, vram)
     await state.touch(model_cfg.name)
     raw_body = body if body is not None else await request.body()
-    proxied_body = _rewrite_backend_model(
-        raw_body, model_cfg, request.headers.get("content-type", "").lower()
-    )
 
     await vram.increment_active(model_cfg.name)
     try:
         if stream:
-            return await forward_streaming_request(request, port, path, proxied_body)
-        return await forward_request(request, port, path, proxied_body)
+            return await forward_streaming_request(request, port, path, raw_body)
+        return await forward_request(request, port, path, raw_body)
     finally:
         await vram.decrement_active(model_cfg.name)
 
@@ -316,7 +273,7 @@ async def _audio_form_request(
     model_cfg = _require_model(
         settings, model_name, expected_types={ModelType.transcription}
     )
-    if model_cfg.backend not in (BackendType.openvino, BackendType.transformers):
+    if model_cfg.backend != BackendType.openvino:
         raise HTTPException(
             status_code=400,
             detail=(
@@ -404,50 +361,21 @@ async def audio_speech(
     state: StateManager = Depends(get_state),
 ) -> Response:
     model_cfg = _require_model(settings, body.model, expected_types={ModelType.speech})
-
-    if model_cfg.backend == BackendType.tts:
-        await _ensure_loaded(model_cfg, vram)
-        await state.touch(model_cfg.name)
-        backend = vram.get_instance(model_cfg.name)
-        if not isinstance(backend, TTSBackend):
-            raise HTTPException(status_code=503, detail="TTS backend not available")
-        await vram.increment_active(model_cfg.name)
-        try:
-            audio = await backend.synthesize(
-                text=body.input,
-                voice=body.voice,
-                response_format=body.response_format or "wav",
-                speed=body.speed or 1.0,
-            )
-        finally:
-            await vram.decrement_active(model_cfg.name)
-        media_type = _MEDIA_TYPES.get(body.response_format or "wav", "audio/wav")
-        return Response(content=audio, media_type=media_type)
-
-    if model_cfg.backend == BackendType.openvino:
-        return await _proxy_model_request(
-            request,
-            model_cfg=model_cfg,
-            state=state,
-            vram=vram,
-            path="v3/audio/speech",
+    if model_cfg.backend != BackendType.openvino:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Model '{body.model}' does not use a backend that supports audio "
+                "speech endpoints."
+            ),
         )
 
-    if model_cfg.backend == BackendType.transformers:
-        return await _proxy_model_request(
-            request,
-            model_cfg=model_cfg,
-            state=state,
-            vram=vram,
-            path="v1/audio/speech",
-        )
-
-    raise HTTPException(
-        status_code=400,
-        detail=(
-            f"Model '{body.model}' does not use a backend that supports audio "
-            "speech endpoints."
-        ),
+    return await _proxy_model_request(
+        request,
+        model_cfg=model_cfg,
+        state=state,
+        vram=vram,
+        path="v3/audio/speech",
     )
 
 
@@ -542,38 +470,6 @@ async def systemone(
     model_cfg = _require_model(
         settings, body.model, expected_types={ModelType.decision}
     )
-
-    if model_cfg.backend == BackendType.laya:
-        await _ensure_loaded(model_cfg, vram)
-        await state.touch(model_cfg.name)
-        backend = vram.get_instance(model_cfg.name)
-        if not isinstance(backend, LayaBackend):
-            raise HTTPException(status_code=503, detail="Laya backend not available")
-
-        controls = body.model_dump(exclude={"model", "state", "questions"})
-        await vram.increment_active(model_cfg.name)
-        try:
-            result = await backend.predict(
-                body.state,
-                body.questions,
-                model=model_cfg.laya_model,
-                **controls,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except RuntimeError as exc:
-            logger.warning("Laya inference failed for '%s': %s", model_cfg.name, exc)
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except Exception as exc:
-            logger.exception("Unexpected Laya failure for '%s'", model_cfg.name)
-            raise HTTPException(
-                status_code=500, detail=f"Laya inference failed: {exc}"
-            ) from exc
-        finally:
-            await vram.decrement_active(model_cfg.name)
-
-        return JSONResponse(content=jsonable_encoder(result))
-
     return await _proxy_model_request(
         request,
         model_cfg=model_cfg,
@@ -591,7 +487,6 @@ _KSERVE_MODEL_TYPES = {
     ModelType.llm,
     ModelType.embedding,
     ModelType.rerank,
-    ModelType.classification,
     ModelType.detection,
     ModelType.segmentation,
     ModelType.ocr,

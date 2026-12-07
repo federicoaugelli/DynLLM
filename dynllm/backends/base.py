@@ -11,7 +11,7 @@ Two families are provided:
     Runs an external HTTP server (``llama-server``, ``ovms``, …) as a child
     process and proxies inference to it.
 ``InProcessBackend``
-    Loads the model inside the DynLLM process (``tts``, ``privacy_filter``) and
+    Loads the model inside the DynLLM process (``privacy_filter``) and
     answers directly, off-loading blocking work to a thread pool.
 """
 

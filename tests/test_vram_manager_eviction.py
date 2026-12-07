@@ -57,22 +57,22 @@ def _state(name: str, vram_mb: int, order: int) -> ModelState:
 
 @pytest.mark.asyncio
 async def test_zero_vram_model_is_not_evicted_for_gpu_space() -> None:
-    laya = _state("laya", 0, order=3)
+    cpu_model = _state("cpu-model", 0, order=3)
     gpu_a = _state("gpu-a", 60, order=1)
     gpu_b = _state("gpu-b", 40, order=2)
-    state = FakeState([laya, gpu_a, gpu_b])
+    state = FakeState([cpu_model, gpu_a, gpu_b])
     manager = _TestManager(Settings(total_vram_mb=100), state)
 
     await manager._evict_for(30)
 
     assert state.unloaded == ["gpu-b"]
-    assert laya.status == ModelStatus.loaded
+    assert cpu_model.status == ModelStatus.loaded
 
 
 @pytest.mark.asyncio
 async def test_zero_vram_only_reports_no_evictable_model() -> None:
-    laya = _state("laya", 0, order=1)
-    state = FakeState([laya])
+    cpu_model = _state("cpu-model", 0, order=1)
+    state = FakeState([cpu_model])
     manager = _TestManager(Settings(total_vram_mb=5), state)
 
     with pytest.raises(RuntimeError, match="No loaded model can free GPU memory"):
@@ -83,9 +83,9 @@ async def test_zero_vram_only_reports_no_evictable_model() -> None:
 
 @pytest.mark.asyncio
 async def test_busy_and_zero_vram_models_are_named_in_error() -> None:
-    laya = _state("laya", 0, order=1)
+    cpu_model = _state("cpu-model", 0, order=1)
     gpu = _state("gpu", 60, order=2)
-    state = FakeState([laya, gpu])
+    state = FakeState([cpu_model, gpu])
     manager = _TestManager(Settings(total_vram_mb=100), state)
     await manager.increment_active("gpu")
 

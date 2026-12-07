@@ -6,43 +6,20 @@ import pytest
 from fastapi.testclient import TestClient
 
 from dynllm.api import routes
-from dynllm.backends.tts import TTSBackend
-from dynllm.backends.tts.base import TTSEngine
 from dynllm.main import create_app
-
-
-class DummyTTSEngine(TTSEngine):
-    def load(self) -> None:
-        self._loaded = True
-
-    def unload(self) -> None:
-        self._loaded = False
-
-    def synthesize(self, text, *, voice=None, response_format="wav", speed=1.0):
-        return b"fake-audio-data"
 
 
 class DummyVRAM:
     def __init__(self) -> None:
         self.loaded_models: list[str] = []
         self._ports: dict[str, int] = {}
-        self._instances: dict[str, TTSBackend] = {}
 
     async def ensure_loaded(self, model):
         self.loaded_models.append(model.name)
-        if model.name not in self._ports:
-            self._ports[model.name] = 9123
-            tts = TTSBackend()
-            tts._engine = DummyTTSEngine(model_path="", device="cpu")
-            tts._engine._loaded = True
-            self._instances[model.name] = tts
-        return self._ports[model.name]
+        return self._ports.setdefault(model.name, 9123)
 
     async def get_port(self, model_name: str) -> int | None:
         return self._ports.get(model_name)
-
-    def get_instance(self, model_name: str):
-        return self._instances.get(model_name)
 
     async def increment_active(self, model_name: str) -> None:
         pass
@@ -66,7 +43,6 @@ def app(tmp_path: Path):
         """
 enabled_backends:
   - openvino
-  - tts
 models:
   - name: whisper-ov
     path: /tmp/whisper-ov
@@ -74,12 +50,11 @@ models:
     model_type: transcription
     target_device: CPU
     vram_mb: 0
-  - name: speech-tts
-    path: Qwen/Qwen3-TTS
-    backend: tts
+  - name: kokoro-ov
+    path: /tmp/kokoro-ov
+    backend: openvino
     model_type: speech
-    tts_engine: qwen
-    target_device: cpu
+    target_device: CPU
     vram_mb: 0
   - name: phi3-ov
     path: /tmp/phi3-ov
@@ -136,17 +111,16 @@ def test_audio_translations_proxy_to_ovms(client):
     assert client.app.state._forwarded[0][1] == "v3/audio/translations"
 
 
-def test_audio_speech_via_tts_backend(client):
+def test_audio_speech_proxies_to_ovms(client):
     response = client.post(
         "/v1/audio/speech",
-        json={"model": "speech-tts", "input": "Hello world"},
+        json={"model": "kokoro-ov", "input": "Hello world", "voice": "af_alloy"},
     )
 
     assert response.status_code == 200
-    assert client.app.state._dummy_vram.loaded_models == ["speech-tts"]
-    assert client.app.state._dummy_state.touched == ["speech-tts"]
-    assert response.content == b"fake-audio-data"
-    assert response.headers["content-type"] == "audio/wav"
+    assert client.app.state._dummy_vram.loaded_models == ["kokoro-ov"]
+    assert client.app.state._dummy_state.touched == ["kokoro-ov"]
+    assert client.app.state._forwarded[0][1] == "v3/audio/speech"
 
 
 def test_chat_rejects_transcription_model(client):

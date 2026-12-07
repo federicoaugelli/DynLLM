@@ -268,3 +268,38 @@ async def test_transcription_ready_interprets_status_codes() -> None:
     assert await backend._transcription_ready(_FakeClient([202]), 9100, "whisper")
     assert await backend._transcription_ready(_FakeClient([400]), 9100, "whisper")
     assert await backend._transcription_ready(_FakeClient([422]), 9100, "whisper")
+
+
+def _speech_model(tmp_path: Path, name: str = "kokoro-ov") -> ModelConfig:
+    model_dir = tmp_path / "OpenVINO" / name
+    model_dir.mkdir(parents=True, exist_ok=True)
+    return ModelConfig(
+        name=name,
+        path=model_dir,
+        backend=BackendType.openvino,
+        vram_mb=0,
+        target_device="CPU",
+        model_type=ModelType.speech,
+    )
+
+
+def test_speech_command_uses_text2speech_task(tmp_path: Path) -> None:
+    backend = OpenVINOBackend(binary="ovms")
+    model = _speech_model(tmp_path)
+
+    cmd = backend._build_command(model, 9101, tmp_path)
+
+    assert cmd[cmd.index("--source_model") + 1] == "kokoro-ov"
+    assert cmd[cmd.index("--task") + 1] == "text2speech"
+    assert cmd[cmd.index("--target_device") + 1] == "CPU"
+
+
+@pytest.mark.anyio
+async def test_speech_ready_probes_with_synthesis_request(tmp_path: Path) -> None:
+    backend = OpenVINOBackend(binary="ovms")
+    model = _speech_model(tmp_path)
+
+    assert await backend._task_model_ready(_FakeClient([200]), 9100, model)
+    assert await backend._task_model_ready(_FakeClient([400]), 9100, model)
+    assert not await backend._task_model_ready(_FakeClient([404]), 9100, model)
+    assert not await backend._task_model_ready(_FakeClient([503]), 9100, model)

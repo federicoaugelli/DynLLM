@@ -133,6 +133,10 @@ class OpenVINOBackend(SubprocessBackend):
             return self._build_config_command(model, port, model_path, workdir)
         if model.model_type == ModelType.transcription:
             return self._build_task_command(model, port, model_path, "speech2text")
+        if model.model_type == ModelType.speech:
+            # OVMS defaults to --model_type kokoro; pass extra_args to override
+            # (e.g. ["--model_type", "speecht5"]).
+            return self._build_task_command(model, port, model_path, "text2speech")
         if model.model_type == ModelType.image_generation:
             return self._build_task_command(model, port, model_path, "image_generation")
         raise RuntimeError(
@@ -260,6 +264,8 @@ class OpenVINOBackend(SubprocessBackend):
         """Readiness probe for OVMS task models, which skip KServe registration."""
         if model.model_type == ModelType.transcription:
             return await self._transcription_ready(client, port, model.name)
+        if model.model_type == ModelType.speech:
+            return await self._speech_ready(client, port, model.name)
         if model.model_type == ModelType.image_generation:
             path = "v3/images/generations"
         else:
@@ -298,6 +304,33 @@ class OpenVINOBackend(SubprocessBackend):
                 f"http://127.0.0.1:{port}/v3/audio/transcriptions",
                 files={"file": ("probe.wav", _probe_wav(), "audio/wav")},
                 data={"model": model_name},
+                timeout=httpx.Timeout(connect=3.0, read=15.0, write=5.0, pool=5.0),
+            )
+        except (httpx.ConnectError, httpx.ReadError, httpx.TimeoutException):
+            return False
+        return resp.status_code in (200, 202, 400, 422)
+
+    async def _speech_ready(
+        self, client: httpx.AsyncClient, port: int, model_name: str
+    ) -> bool:
+        """Probe text-to-speech with a tiny synthesis request.
+
+        ``OPTIONS /v3/audio/speech`` answers 200 as soon as OVMS binds the port,
+        before the Kokoro mediapipe graph is registered, which made the first
+        client request fail with 404.  A real POST only succeeds once the graph
+        is available, so treat 200/202 as ready.  ``400/422`` also prove the
+        endpoint is accepting traffic (the probe body may not suit every TTS
+        model); ``404/503`` mean it is still loading.
+        """
+        try:
+            resp = await client.post(
+                f"http://127.0.0.1:{port}/v3/audio/speech",
+                json={
+                    "model": model_name,
+                    "input": "ready",
+                    "voice": "af_alloy",
+                    "language": "en-us",
+                },
                 timeout=httpx.Timeout(connect=3.0, read=15.0, write=5.0, pool=5.0),
             )
         except (httpx.ConnectError, httpx.ReadError, httpx.TimeoutException):
