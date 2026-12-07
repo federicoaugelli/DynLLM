@@ -84,6 +84,83 @@ def test_non_llm_command_uses_config_file(tmp_path: Path) -> None:
     assert model_config["target_device"] == "GPU"
 
 
+def test_flat_ir_repo_is_staged_for_config_flow(tmp_path: Path) -> None:
+    backend = OpenVINOBackend(binary="ovms")
+    model_dir = tmp_path / "models" / "deimv2"
+    model_dir.mkdir(parents=True)
+    (model_dir / "deimv2_m.xml").write_text("<net/>")
+    (model_dir / "deimv2_m.bin").write_bytes(b"weights")
+    model = ModelConfig(
+        name="deimv2-m",
+        path=model_dir,
+        backend=BackendType.openvino,
+        vram_mb=600,
+        target_device="GPU",
+        model_type=ModelType.detection,
+    )
+
+    cmd = backend._build_command(model, 9101, tmp_path)
+
+    config_path = Path(cmd[cmd.index("--config_path") + 1])
+    config = json.loads(config_path.read_text())
+    model_config = config["model_config_list"][0]["config"]
+
+    repo_path = Path(model_config["base_path"])
+    assert repo_path == tmp_path / "ovms_repo"
+    assert (repo_path / "1" / "deimv2_m.xml").resolve() == (
+        model_dir / "deimv2_m.xml"
+    ).resolve()
+    assert (repo_path / "1" / "deimv2_m.bin").resolve() == (
+        model_dir / "deimv2_m.bin"
+    ).resolve()
+
+
+def test_flat_ir_prefers_openvino_model_xml(tmp_path: Path) -> None:
+    backend = OpenVINOBackend(binary="ovms")
+    model_dir = tmp_path / "models" / "embedding"
+    model_dir.mkdir(parents=True)
+    (model_dir / "openvino_model.xml").write_text("<net/>")
+    (model_dir / "openvino_model.bin").write_bytes(b"weights")
+    (model_dir / "openvino_tokenizer.xml").write_text("<net/>")
+    model = ModelConfig(
+        name="bge",
+        path=model_dir,
+        backend=BackendType.openvino,
+        vram_mb=1024,
+        target_device="CPU",
+        model_type=ModelType.embedding,
+    )
+
+    cmd = backend._build_command(model, 9101, tmp_path)
+
+    config_path = Path(cmd[cmd.index("--config_path") + 1])
+    config = json.loads(config_path.read_text())
+    repo_path = Path(config["model_config_list"][0]["config"]["base_path"])
+    assert (repo_path / "1" / "openvino_model.xml").exists()
+    assert not (repo_path / "1" / "openvino_tokenizer.xml").exists()
+
+
+def test_numeric_version_dir_is_used_as_is(tmp_path: Path) -> None:
+    backend = OpenVINOBackend(binary="ovms")
+    model_dir = tmp_path / "models" / "versioned"
+    (model_dir / "1").mkdir(parents=True)
+    (model_dir / "1" / "model.xml").write_text("<net/>")
+    model = ModelConfig(
+        name="versioned",
+        path=model_dir,
+        backend=BackendType.openvino,
+        vram_mb=1024,
+        target_device="CPU",
+        model_type=ModelType.classification,
+    )
+
+    cmd = backend._build_command(model, 9101, tmp_path)
+
+    config_path = Path(cmd[cmd.index("--config_path") + 1])
+    config = json.loads(config_path.read_text())
+    assert config["model_config_list"][0]["config"]["base_path"] == str(model_dir)
+
+
 def test_validate_rejects_missing_model_path(tmp_path: Path) -> None:
     backend = OpenVINOBackend(binary="ovms")
     model = ModelConfig(
@@ -300,6 +377,41 @@ async def test_speech_ready_probes_with_synthesis_request(tmp_path: Path) -> Non
     model = _speech_model(tmp_path)
 
     assert await backend._task_model_ready(_FakeClient([200]), 9100, model)
+    assert await backend._task_model_ready(_FakeClient([400]), 9100, model)
+    assert not await backend._task_model_ready(_FakeClient([404]), 9100, model)
+    assert not await backend._task_model_ready(_FakeClient([503]), 9100, model)
+
+
+def _image_generation_model(
+    tmp_path: Path, name: str = "flux2-klein"
+) -> ModelConfig:
+    model_dir = tmp_path / "OpenVINO" / name
+    model_dir.mkdir(parents=True, exist_ok=True)
+    return ModelConfig(
+        name=name,
+        path=model_dir,
+        backend=BackendType.openvino,
+        vram_mb=7000,
+        target_device="GPU",
+        model_type=ModelType.image_generation,
+    )
+
+
+def test_image_generation_command_uses_task(tmp_path: Path) -> None:
+    backend = OpenVINOBackend(binary="ovms")
+    model = _image_generation_model(tmp_path)
+
+    cmd = backend._build_command(model, 9101, tmp_path)
+
+    assert cmd[cmd.index("--task") + 1] == "image_generation"
+    assert cmd[cmd.index("--target_device") + 1] == "GPU"
+
+
+@pytest.mark.anyio
+async def test_image_generation_ready_waits_for_graph(tmp_path: Path) -> None:
+    backend = OpenVINOBackend(binary="ovms")
+    model = _image_generation_model(tmp_path)
+
     assert await backend._task_model_ready(_FakeClient([400]), 9100, model)
     assert not await backend._task_model_ready(_FakeClient([404]), 9100, model)
     assert not await backend._task_model_ready(_FakeClient([503]), 9100, model)

@@ -52,6 +52,7 @@ _SUPPORTED_MODEL_TYPES: dict[BackendType, tuple[ModelType, ...]] = {
         ModelType.speech,
         ModelType.embedding,
         ModelType.rerank,
+        ModelType.classification,
         ModelType.detection,
         ModelType.segmentation,
         ModelType.ocr,

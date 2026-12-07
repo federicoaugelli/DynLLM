@@ -487,6 +487,7 @@ _KSERVE_MODEL_TYPES = {
     ModelType.llm,
     ModelType.embedding,
     ModelType.rerank,
+    ModelType.classification,
     ModelType.detection,
     ModelType.segmentation,
     ModelType.ocr,

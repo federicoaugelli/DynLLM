@@ -302,6 +302,15 @@ models:
     target_device: GPU
     vram_mb: 800
 
+  # --- CV model: image classification (OpenVINO example) ---
+  # Accessible via KServe API: POST /v2/models/resnet50/infer
+  - name: "resnet50"
+    path: "/mnt/models/openvino/resnet50"
+    backend: openvino
+    model_type: classification
+    target_device: GPU
+    vram_mb: 400
+
   # --- OCR model (OpenVINO example) ---
   # Accessible via KServe API: POST /v2/models/paddle-ocr/infer
   - name: "paddle-ocr"

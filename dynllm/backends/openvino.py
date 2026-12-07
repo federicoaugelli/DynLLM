@@ -35,6 +35,7 @@ _CONFIG_MODEL_TYPES = frozenset(
     {
         ModelType.embedding,
         ModelType.rerank,
+        ModelType.classification,
         ModelType.detection,
         ModelType.segmentation,
         ModelType.ocr,
@@ -144,15 +145,52 @@ class OpenVINOBackend(SubprocessBackend):
             f"for '{model.name}'"
         )
 
+    def _prepare_model_repo(self, model_path: Path, workdir: Path) -> Path:
+        """Return an OVMS model repository for a single IR model.
+
+        OVMS's config-file flow expects ``<base_path>/<version>/<model>.xml``.
+        Hugging Face OpenVINO repos usually ship a flat directory with
+        ``openvino_model.xml`` (or a model-specific name like
+        ``deimv2_m.xml``).  When no numeric version directory exists, stage the
+        IR in a temporary version-1 repository so the flat layout works
+        without copying or renaming the model files.
+        """
+        if any(
+            child.is_dir() and child.name.isdigit()
+            for child in model_path.iterdir()
+        ):
+            return model_path
+
+        xml_files = sorted(model_path.glob("*.xml"))
+        preferred = model_path / "openvino_model.xml"
+        if preferred.is_file():
+            xml_file = preferred
+        elif len(xml_files) == 1:
+            xml_file = xml_files[0]
+        else:
+            return model_path
+
+        repo_dir = workdir / "ovms_repo"
+        version_dir = repo_dir / "1"
+        version_dir.mkdir(parents=True, exist_ok=True)
+
+        xml_link = version_dir / xml_file.name
+        xml_link.symlink_to(xml_file.resolve())
+        bin_file = xml_file.with_suffix(".bin")
+        if bin_file.is_file():
+            (version_dir / bin_file.name).symlink_to(bin_file.resolve())
+        return repo_dir
+
     def _build_config_command(
         self, model: ModelConfig, port: int, model_path: Path, workdir: Path
     ) -> list[str]:
+        repo_path = self._prepare_model_repo(model_path, workdir)
         config = {
             "model_config_list": [
                 {
                     "config": {
                         "name": model.name,
-                        "base_path": str(model_path),
+                        "base_path": str(repo_path),
                         "target_device": model.target_device,
                         **({"shape": model.ovms_shape} if model.ovms_shape else {}),
                     }
@@ -267,25 +305,39 @@ class OpenVINOBackend(SubprocessBackend):
         if model.model_type == ModelType.speech:
             return await self._speech_ready(client, port, model.name)
         if model.model_type == ModelType.image_generation:
-            path = "v3/images/generations"
-        else:
-            logger.debug(
-                "OVMS port %d: no task readiness probe for model_type '%s'",
-                port,
-                model.model_type.value,
-            )
-            return False
+            return await self._image_generation_ready(client, port, model.name)
 
+        logger.debug(
+            "OVMS port %d: no task readiness probe for model_type '%s'",
+            port,
+            model.model_type.value,
+        )
+        return False
+
+    async def _image_generation_ready(
+        self, client: httpx.AsyncClient, port: int, model_name: str
+    ) -> bool:
+        """Probe image generation without actually generating an image.
+
+        ``OPTIONS /v3/images/generations`` answers 200 as soon as OVMS binds
+        the port, before the MediaPipe graph is registered, which made the
+        first client request fail with "graph definition ... is not found".
+        A POST with only the model field is rejected by the graph with 400
+        ("prompt field is missing") once it is live, so use that as the probe.
+        """
         try:
-            resp = await client.options(f"http://127.0.0.1:{port}/{path}")
+            resp = await client.post(
+                f"http://127.0.0.1:{port}/v3/images/generations",
+                json={"model": model_name},
+                timeout=httpx.Timeout(connect=3.0, read=10.0, write=5.0, pool=5.0),
+            )
         except (httpx.ConnectError, httpx.ReadError, httpx.TimeoutException):
             return False
-        if resp.status_code in (200, 204, 405):
+        if resp.status_code == 400:
             logger.info(
-                "OVMS on port %d: %s model '%s' is ready",
+                "OVMS on port %d: image_generation model '%s' is ready",
                 port,
-                model.model_type.value,
-                model.name,
+                model_name,
             )
             return True
         return False
