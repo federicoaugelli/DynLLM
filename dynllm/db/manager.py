@@ -98,6 +98,14 @@ class StateManager:
                 session.add(row)
                 session.commit()
 
+    async def record_process(self, name: str, pid: int, port: int) -> None:
+        """Remember a spawned process even during a long readiness wait."""
+        async with self._lock:
+            with Session(self._engine) as session:
+                row = self._get_or_create(session, name)
+                row.pid, row.port = pid, port
+                session.commit()
+
     async def set_loaded(self, name: str, pid: int, port: int, load_order: int) -> None:
         async with self._lock:
             with Session(self._engine) as session:
@@ -141,14 +149,18 @@ class StateManager:
                     session.commit()
 
     async def total_loaded_vram(self) -> int:
-        """Return total VRAM consumed by all loaded/loading models."""
-        loaded = await self.get_loaded()
-        return sum(r.vram_mb for r in loaded)
+        """Declared VRAM stays reserved until the backend actually stops."""
+        return sum(
+            row.vram_mb
+            for row in await self.get_all()
+            if row.status
+            in (ModelStatus.loading, ModelStatus.loaded, ModelStatus.unloading)
+        )
 
     async def heal_stale_states(self) -> None:
         """
-        On startup, any model left in 'loading' or 'unloading' state
-        from a previous crash is marked as unloaded.
+        Reset incomplete transitions without a process. VRAMManager checks
+        persisted PIDs before clearing their reservations at startup.
         """
         async with self._lock:
             with Session(self._engine) as session:
@@ -157,6 +169,8 @@ class StateManager:
                     select(ModelState).where(ModelState.status.in_(stale_states))
                 ).all()
                 for row in rows:
+                    if row.pid:
+                        continue
                     logger.warning(
                         "Healing stale state for model '%s' (%s -> unloaded)",
                         row.name,

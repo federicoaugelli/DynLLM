@@ -14,7 +14,7 @@ class DummyVRAM:
         self.loaded_models: list[str] = []
         self._ports: dict[str, int] = {}
 
-    async def ensure_loaded(self, model):
+    async def acquire(self, model):
         self.loaded_models.append(model.name)
         return self._ports.setdefault(model.name, 9123)
 

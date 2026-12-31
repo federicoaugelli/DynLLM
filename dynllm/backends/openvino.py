@@ -94,7 +94,7 @@ class OpenVINOBackend(SubprocessBackend):
     def _validate(self, model: ModelConfig) -> None:
         if not Path(model.path).exists():
             raise RuntimeError(f"Model path not found: {model.path}")
-        self._binary_for(model)
+        self._binary = self._binary_for(model)
 
     def _binary_for(self, model: ModelConfig) -> str:
         """Return this model's OVMS executable, honouring ``ovms_binary``."""
@@ -272,6 +272,9 @@ class OpenVINOBackend(SubprocessBackend):
 
         async with httpx.AsyncClient(timeout=3.0) as client:
             while asyncio.get_event_loop().time() < deadline:
+                if self.has_exited:
+                    logger.warning("Backend for '%s' exited during startup", model.name)
+                    return False
                 try:
                     resp = await client.get(ready_url)
                     if resp.status_code == 200:

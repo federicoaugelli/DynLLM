@@ -8,9 +8,11 @@ compatible API::
     ns-server --model <dir|model.json|merged.gguf> --host 127.0.0.1 \\
               --port <port> --alias <name> [--max-seq N]
 
-    GET  /health              -> {"status":"ok"}
+    GET  /health              -> {"status":"ok", "vram": {...}}
     GET  /v1/models           -> the single ``--alias`` entry
     POST /v1/chat/completions -> OpenAI chat completions (SSE + JSON)
+    GET  /v1/vram             -> expert-pool state (loan support, loaned MiB)
+    POST /v1/vram             -> {"reserve_mib": N} hand back N MiB, 0 = refill
 
 Notable engine behaviours a proxy must respect:
 
@@ -19,7 +21,10 @@ Notable engine behaviours a proxy must respect:
   readiness is "port answers ``/health``" and needs a generous budget.
 * Single worker, requests serialize; treat one loaded ns model as occupying
   (almost) the whole GPU — ``vram_mb`` should be set high enough that VRAM
-  pressure evicts any co-resident model before ns loads.
+  pressure evicts any co-resident model before ns loads.  The exception is a
+  model declared ``lane: big`` with ``lease: neutronstar``: it stays resident
+  and lends part of its expert pool to guests through ``/v1/vram`` (see
+  ``dynllm/core/leases.py``).
 * Only ``/v1/chat/completions`` exists; ``/v1/completions``, embeddings and
   rerank are rejected by the routes layer.
 * ``ns-server`` writes its compile/prefix cache under ``.cache/`` relative to
@@ -41,6 +46,7 @@ import httpx
 
 from dynllm.backends.base import SubprocessBackend
 from dynllm.core.config import BackendType, ModelConfig
+from dynllm.core.leases import VramLeaseError, VramLeaseState
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +58,15 @@ _READY_TIMEOUT_SECONDS = 300.0
 
 # ns-server aborts at startup with any non-zero value (classic-decode only).
 _FORBIDDEN_ENV = {"NS3_SPEC"}
+
+# Error ``type`` strings of the /v1/vram endpoint (vram_loan_spec.md §3.3).
+_LEASE_ERROR_KINDS = {
+    400: "invalid_request_error",
+    415: "invalid_request_error",
+    409: "loan_unsupported",
+    503: "vram_unavailable",
+    500: "pool_error",
+}
 
 
 class NeutronStarBackend(SubprocessBackend):
@@ -162,3 +177,94 @@ class NeutronStarBackend(SubprocessBackend):
             model.name,
         )
         return False
+
+    # ------------------------------------------------------------------
+    # VRAM lease (GET/POST /v1/vram)
+    # ------------------------------------------------------------------
+
+    supports_vram_lease = True
+
+    async def vram_lease_state(
+        self, port: int, timeout: float = 5.0
+    ) -> Optional[VramLeaseState]:
+        """Read the expert-pool state; ``None`` when the model has no loanable store.
+
+        ``ns-server`` serves this from the engine thread between requests, so
+        behind a long generation the call waits: keep *timeout* short and
+        treat a timeout as "state unknown", never as "no loan".
+        """
+        payload, status = await self._vram_call(port, "GET", None, timeout)
+        if status == 409:
+            return None
+        if status != 200:
+            raise self._lease_error(port, status, payload)
+        return VramLeaseState.from_json(payload)
+
+    async def vram_lease_reserve(
+        self, port: int, reserve_mib: int, timeout: float = 5.0
+    ) -> VramLeaseState:
+        """Ask for *reserve_mib* MiB of the expert pool back (0 = refill).
+
+        The engine shrinks to its floor if asked for more than it can give
+        (still a 200 with ``at_floor``); callers compare ``loaned_mib`` with
+        what they need.  A 503 means the grow-back could not allocate (a
+        guest still holds the memory): retry the same call later.
+        """
+        if reserve_mib < 0:
+            raise ValueError("reserve_mib must be >= 0")
+        payload, status = await self._vram_call(
+            port, "POST", {"reserve_mib": int(reserve_mib)}, timeout
+        )
+        if status != 200:
+            raise self._lease_error(port, status, payload)
+        return VramLeaseState.from_json(payload)
+
+    # ------------------------------------------------------------------
+    # Internals
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def _vram_call(
+        port: int, method: str, body: Optional[dict], timeout: float
+    ) -> tuple[dict, int]:
+        """One HTTP call to ``/v1/vram``; returns ``(json, status)``.
+
+        Transport failures (nothing listening, timeout) surface as
+        ``VramLeaseError`` with ``status_code == 0`` so the orchestrator can
+        distinguish "no answer" from "refused".
+        """
+        url = f"http://127.0.0.1:{port}/v1/vram"
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.request(method, url, json=body)
+        except httpx.HTTPError as exc:
+            raise VramLeaseError(
+                f"ns-server /v1/vram on port {port}: {exc}", kind="transport"
+            ) from exc
+        try:
+            payload = resp.json() if resp.content else {}
+        except ValueError as exc:
+            raise VramLeaseError(
+                f"ns-server /v1/vram on port {port}: non-JSON body "
+                f"(HTTP {resp.status_code})",
+                status_code=resp.status_code,
+                kind="transport",
+            ) from exc
+        if not isinstance(payload, dict):
+            raise VramLeaseError(
+                f"ns-server /v1/vram on port {port}: unexpected body {payload!r}",
+                status_code=resp.status_code,
+                kind="transport",
+            )
+        return payload, resp.status_code
+
+    @staticmethod
+    def _lease_error(port: int, status: int, payload: dict) -> VramLeaseError:
+        error = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+        kind = str(error.get("type") or _LEASE_ERROR_KINDS.get(status, "http_error"))
+        message = str(error.get("message") or payload or "no details")
+        return VramLeaseError(
+            f"ns-server /v1/vram on port {port} answered {status} ({kind}): {message}",
+            status_code=status,
+            kind=kind,
+        )

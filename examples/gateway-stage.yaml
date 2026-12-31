@@ -1,0 +1,105 @@
+# Standalone contract fixture. Paths, memory, limits and capabilities are examples.
+# Use --check-config or the loopback tests. Replace worker settings before real use.
+server: {host: 127.0.0.1, port: 8100}
+db_path: dynllm-stage.db
+legacy_local_api: false
+admin_credential_env: DYNLLM_ADMIN_KEY
+local_credential_env: DYNLLM_SERVICE_KEY
+enabled_backends: [openvino, neutronstar, llamacpp, privacy_filter]
+
+models:
+  - name: lfm3-1.7b
+    backend: openvino
+    path: /fixture/lfm
+    vram_mb: 2000
+    chat:
+      context_window: 32000
+      max_output_tokens: 8192
+      allow: [chat, streaming, tools, usage]
+    service_operations: [responses, kserve]
+  - name: qwen4-35b-a3b
+    backend: neutronstar
+    path: /fixture/qwen
+    vram_mb: 7000
+    ns_max_seq: 65536
+    chat:
+      max_output_tokens: 8192
+      allow: [chat, streaming, tools, usage, reasoning_history]
+  - name: nemochonk
+    backend: neutronstar
+    path: /fixture/core
+    vram_mb: 7000
+    ns_max_seq: 102400
+    chat:
+      max_output_tokens: 16384
+      allow: [chat, streaming, tools, usage, reasoning_history, thinking_budget]
+      max_thinking_tokens: 4096
+  - name: minicpm-ocr
+    backend: openvino
+    path: /fixture/ocr
+    vram_mb: 2500
+    chat:
+      interactive: false
+      context_window: 8192
+      max_output_tokens: 2048
+      allow: [chat, images]
+  - name: clef-flash
+    alias: decision-flash
+    model_type: decision
+    backend: llamacpp
+    path: /fixture/clef.gguf
+    vram_mb: 350
+  - name: privacy-filter
+    model_type: classification
+    backend: privacy_filter
+    path: /fixture/privacy
+    vram_mb: 0
+
+providers:
+  tokenplan:
+    type: openai_compatible
+    base_url_env: TOKENPLAN_BASE_URL
+    api_key_env: TOKENPLAN_API_KEY
+
+remote_models:
+  - name: deepseek-v4.1-flash-1214
+    alias: flash
+    provider: tokenplan
+    context_window: 200000
+    max_output_tokens: 16384
+    allow: [chat, streaming, tools, usage, reasoning_history]
+  - name: glm-5.4
+    alias: pro
+    provider: tokenplan
+    context_window: 200000
+    max_output_tokens: 16384
+    allow: [chat, streaming, tools, usage, reasoning_history]
+  - name: qwen4-max
+    alias: max
+    provider: tokenplan
+    context_window: 200000
+    max_output_tokens: 16384
+    allow: [chat, streaming, tools, usage, reasoning_history]
+
+aliases:
+  nano: {target: lfm3-1.7b}
+  mini: {target: qwen4-35b-a3b, context_window: 32000}
+  base: {target: qwen4-35b-a3b, context_window: 64000}
+  core:
+    target: nemochonk
+    context_window: 100000
+    allow: [chat, streaming, tools, usage, reasoning_history, thinking_budget]
+
+clients:
+  laptop:
+    credential_env: PI_LAPTOP_KEY
+    aliases: [nano, mini, base, core, flash, pro, max, minicpm-ocr]
+    allow: [chat, streaming, tools, usage, reasoning_history, thinking_budget, images]
+  ct110:
+    credential_env: PI_CT110_KEY
+    aliases: [nano, mini, base, core, flash, pro, max]
+    allow: [chat, streaming, tools, usage, reasoning_history, thinking_budget]
+  automation:
+    credential_env: PI_AUTOMATION_KEY
+    aliases: [nano, mini, base, core, flash, pro, max]
+    allow: [chat, streaming, tools, usage, reasoning_history]

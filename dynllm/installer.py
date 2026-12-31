@@ -54,6 +54,14 @@ _INSTALL_HINTS: dict[BackendType, str] = {
         "  Requires the OpenVINO runtime and Intel GPU compute-runtime.\n"
         "  Or set 'backend.neutronstar_binary' in your config to the full path."
     ),
+    BackendType.strata: (
+        "Strata server wrapper not found.\n"
+        "  Build the SYCL engine under /opt/strata (docs/QWEN4_35B.md there):\n"
+        "    cmake -S engine -B build-sycl -G Ninja -DSTRATA_ENABLE_SYCL=ON ...\n"
+        "  and point 'backend.strata_binary' at run-server.sh.\n"
+        "  The engine needs oneAPI's SYCL runtime and the vendored Level Zero\n"
+        "  loader under /opt/strata/l0/lib."
+    ),
     }
 
 
@@ -101,6 +109,7 @@ def check_backends(settings: Settings) -> None:
         BackendType.llamacpp: settings.backend.llamacpp_binary,
         BackendType.openvino: settings.backend.ovms_binary,
         BackendType.neutronstar: settings.backend.neutronstar_binary,
+        BackendType.strata: settings.backend.strata_binary,
     }
 
     for backend_type in settings.enabled_backends:

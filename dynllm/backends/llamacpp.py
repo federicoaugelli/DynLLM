@@ -79,6 +79,9 @@ class LlamaCppBackend(SubprocessBackend):
 
         async with httpx.AsyncClient(timeout=2.0) as client:
             while asyncio.get_event_loop().time() < deadline:
+                if self.has_exited:
+                    logger.warning("Backend for '%s' exited during startup", model.name)
+                    return False
                 try:
                     resp = await client.get(url)
                     if resp.status_code == 200:

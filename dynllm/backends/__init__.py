@@ -9,12 +9,14 @@ from dynllm.backends.llamacpp import LlamaCppBackend
 from dynllm.backends.neutronstar import NeutronStarBackend
 from dynllm.backends.openvino import OpenVINOBackend
 from dynllm.backends.privacy_filter import PrivacyFilterBackend
+from dynllm.backends.strata import StrataBackend
 from dynllm.core.config import BackendType, Settings
 
 _FACTORIES: dict[BackendType, Callable[[Settings], Backend]] = {
     BackendType.llamacpp: lambda s: LlamaCppBackend(s.backend.llamacpp_binary),
     BackendType.openvino: lambda s: OpenVINOBackend(s.backend.ovms_binary),
     BackendType.neutronstar: lambda s: NeutronStarBackend(s.backend.neutronstar_binary),
+    BackendType.strata: lambda s: StrataBackend(s.backend.strata_binary),
     BackendType.privacy_filter: lambda _s: PrivacyFilterBackend(),
 }
 
@@ -24,6 +26,7 @@ class BackendRegistry:
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        self.excluded_env = settings.gateway_env
 
     def is_enabled(self, backend_type: BackendType) -> bool:
         return backend_type in self._settings.enabled_backends
@@ -37,7 +40,10 @@ class BackendRegistry:
         factory = _FACTORIES.get(backend_type)
         if factory is None:
             raise RuntimeError(f"Unknown backend '{backend_type.value}'.")
-        return factory(self._settings)
+        backend = factory(self._settings)
+        if isinstance(backend, SubprocessBackend):
+            backend.excluded_env = self.excluded_env
+        return backend
 
 
 __all__ = [
@@ -48,5 +54,6 @@ __all__ = [
     "NeutronStarBackend",
     "OpenVINOBackend",
     "PrivacyFilterBackend",
+    "StrataBackend",
     "SubprocessBackend",
 ]

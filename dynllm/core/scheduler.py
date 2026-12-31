@@ -10,6 +10,11 @@ Effective timeout resolution per model:
   3. If the effective timeout is ``math.inf`` (or -1 in config), the model is
      never auto-unloaded by the scheduler (it can still be evicted by VRAM
      pressure or unloaded manually).
+
+The same loop returns VRAM loans: a loan whose guests have not been used for
+``lease_hold`` seconds is given back to the lending model (see
+``VRAMManager.release_expired_loans``). While a model is lending it counts
+as in use.
 """
 
 from __future__ import annotations
@@ -30,6 +35,9 @@ logger = logging.getLogger(__name__)
 # How often (in seconds) the scheduler wakes up and checks idle models.
 # Set to ~10 % of the idle timeout, minimum 10 s.
 _DEFAULT_CHECK_INTERVAL = 30.0
+# With a VRAM lender configured the loop also times lease holds, so it has to
+# tick faster than ``lease_hold_seconds``.
+_MIN_LEASE_CHECK_INTERVAL = 2.0
 
 
 class IdleScheduler:
@@ -58,6 +66,14 @@ class IdleScheduler:
         self._idle_timeout = idle_timeout
         self._settings = settings
         self._check_interval = check_interval
+        if settings is not None and any(m.lease is not None for m in settings.models):
+            holds = [settings.lease_hold_seconds]
+            holds.extend(
+                m.lease_hold for m in settings.models if m.lease_hold is not None
+            )
+            self._check_interval = min(
+                check_interval, max(_MIN_LEASE_CHECK_INTERVAL, min(holds) / 3.0)
+            )
         self._running = False
 
     async def run(self) -> None:
@@ -72,7 +88,11 @@ class IdleScheduler:
             await asyncio.sleep(self._check_interval)
             if not self._running:
                 break
-            await self._check_idle()
+            try:
+                await self._check_idle()
+            except Exception:
+                logger.exception("Idle check failed, will retry on the next tick")
+
         logger.info("Idle scheduler stopped")
 
     def stop(self) -> None:
@@ -96,11 +116,20 @@ class IdleScheduler:
 
     async def _check_idle(self) -> None:
         """Unload any model whose last_used_at is older than its effective idle timeout."""
+        try:
+            await self._vram.release_expired_loans()
+        except Exception as exc:
+            logger.error("Error returning an expired VRAM loan: %s", exc)
+
         loaded = await self._state.get_loaded()
         now = datetime.now(timezone.utc)
 
         for model_state in loaded:
             if model_state.last_used_at is None:
+                continue
+
+            # A model that is lending VRAM is in use: its guests run on it.
+            if self._vram.is_lending(model_state.name):
                 continue
 
             effective_timeout = self._effective_timeout(model_state.name)
@@ -130,7 +159,7 @@ class IdleScheduler:
                     effective_timeout,
                 )
                 try:
-                    await self._vram.unload(model_state.name)
+                    await self._vram.unload_if_idle(model_state)
                 except Exception as exc:
                     logger.error(
                         "Error auto-unloading model '%s': %s",

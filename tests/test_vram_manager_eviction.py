@@ -15,6 +15,9 @@ class FakeState:
     async def total_loaded_vram(self) -> int:
         return sum(m.vram_mb for m in self.models if m.status == ModelStatus.loaded)
 
+    async def get_all(self) -> list[ModelState]:
+        return self.models
+
     async def get_loaded(self) -> list[ModelState]:
         return [m for m in self.models if m.status == ModelStatus.loaded]
 
@@ -39,6 +42,10 @@ class _TestManager(VRAMManager):
         self._settings = settings
         self._state = state
         self._requests = RequestTracker()
+        self._instances = {}
+        self._loan = None
+        self._releasing = False
+        self._pending_refill = None
 
     async def _unload_by_name(self, model_name: str) -> None:
         await self._state.set_unloading(model_name)

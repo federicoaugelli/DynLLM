@@ -196,6 +196,8 @@ class ModelStateResponse(BaseModel):
     pid: Optional[int]
     loaded_at: Optional[str]
     last_used_at: Optional[str]
+    lane: Optional[str] = None
+    """``big``, ``guest`` or ``cpu`` from the config (``None`` for unknown rows)."""
 
 
 class UnloadRequest(BaseModel):

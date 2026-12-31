@@ -8,7 +8,7 @@ from typing import Any
 
 from dynllm.backends.base import InProcessBackend
 from dynllm.backends.gpu import empty_torch_cache
-from dynllm.core.config import BackendType, ModelConfig
+from dynllm.core.config import BackendType, Lane, ModelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +34,7 @@ class PrivacyFilterBackend(InProcessBackend):
 
     def __init__(self) -> None:
         self._pipeline: Any | None = None
+        self._stopped = False
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="privacy")
 
     @property
@@ -60,7 +61,7 @@ class PrivacyFilterBackend(InProcessBackend):
             self._pipeline = pipeline(
                 "token-classification",
                 model=model_path,
-                device_map="auto",
+                device_map="cpu" if model.lane == Lane.cpu else "auto",
             )
             self._pipeline.model.eval()
 
@@ -73,11 +74,19 @@ class PrivacyFilterBackend(InProcessBackend):
         logger.info("Privacy filter model '%s' loaded successfully", model.name)
 
     async def _unload(self) -> None:
-        if self._pipeline is None:
+        if self._stopped:
             return
-        logger.info("Unloading privacy filter model …")
-        self._pipeline = None
-        await self._run(empty_torch_cache)
+
+        # Serialize with a load or classification still running in the worker
+        # after its awaiting request has been cancelled.
+        def _unload_sync() -> None:
+            if self._pipeline is not None:
+                self._pipeline = None
+                empty_torch_cache()
+
+        await self._run(_unload_sync)
+        self._executor.shutdown(wait=False)
+        self._stopped = True
         logger.info("Privacy filter model unloaded")
 
     # ------------------------------------------------------------------
@@ -90,6 +99,7 @@ class PrivacyFilterBackend(InProcessBackend):
         *,
         mask_strategy: str = "replace",
         categories: list[str] | None = None,
+        require_complete: bool = False,
     ) -> dict:
         """Detect and mask PII spans in *text*.
 
@@ -100,7 +110,7 @@ class PrivacyFilterBackend(InProcessBackend):
         if self._pipeline is None:
             raise RuntimeError("Privacy filter model not loaded")
 
-        spans = await self._run(self._classify_sync, text)
+        spans = await self._run(self._classify_sync, text, require_complete)
         if categories:
             allowed = set(categories)
             spans = [s for s in spans if s["entity_group"] in allowed]
@@ -118,7 +128,16 @@ class PrivacyFilterBackend(InProcessBackend):
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._executor, lambda: fn(*args))
 
-    def _classify_sync(self, text: str) -> list[dict]:
+    def _classify_sync(self, text: str, require_complete: bool = False) -> list[dict]:
+        if require_complete:
+            tokenizer = self._pipeline.tokenizer
+            limit = min(
+                tokenizer.model_max_length,
+                getattr(self._pipeline.model.config, "max_position_embeddings", 10**9),
+            )
+            tokens = tokenizer(text, truncation=False, verbose=False)["input_ids"]
+            if not 0 < limit < 10**9 or len(tokens) > limit:
+                raise RuntimeError("Cannot verify full privacy filter coverage")
         results = self._pipeline(text, aggregation_strategy="simple")
         return [
             {

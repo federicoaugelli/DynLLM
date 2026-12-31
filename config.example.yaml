@@ -26,6 +26,27 @@ total_vram_mb: 7500
 idle_timeout_seconds: 300
 
 # ------------------------------------
+# VRAM loans (a lane: big model lending to guests)
+# ------------------------------------
+# Only used when a model declares `lane: big` + `lease` (see the model
+# fields below). While a loan is active the big model stays on the GPU
+# with a smaller expert cache; it only slows down a little (and produces
+# the same outputs).
+#
+# lease_hold_seconds  – how long a guest may keep the borrowed VRAM after
+#                       its last request before the VRAM goes back to the
+#                       big model (the guest is unloaded).
+# lease_wait_seconds  – when the big model is asked for while guests are
+#                       busy or borrowing, how long to wait for the guests
+#                       to finish before they are unloaded anyway (the big
+#                       model has priority).
+# host_ram_reserve_mb – free host RAM (MemAvailable) that must remain
+#                       after a guest declaring `ram_mb` is admitted.
+lease_hold_seconds: 60
+lease_wait_seconds: 60
+host_ram_reserve_mb: 2048
+
+# ------------------------------------
 # Backends
 # ------------------------------------
 # Uncomment only the backends you have installed.
@@ -34,12 +55,14 @@ enabled_backends:
   - openvino           # serves OpenVINO IR models via OVMS (LLM, ASR, TTS, image gen, CV)
   # - privacy_filter  # in-process PII masking via openai/privacy-filter (HF)
   # - neutronstar     # serves merged MoE GGUFs via NeutronStar ns-server (Intel Arc)
+  # - strata          # SYCL engine for Intel Arc (q4_lite), via /opt/strata/run-server.sh
 
 # Backend binary configuration
 backend:
   llamacpp_binary: "llama-server"   # or /full/path/to/llama-server
   ovms_binary: "ovms"               # or /full/path/to/ovms
   # neutronstar_binary: "ns-server"  # or /full/path/to/ns-server
+  # strata_binary: "/opt/strata/run-server.sh"  # wrapper: setvars + vendored L0 loader
   # Port range allocated to backend subprocesses (one port per loaded model)
   port_range_start: 9100
   port_range_end: 9200
@@ -71,12 +94,78 @@ log_level: "info"   # debug | info | warning | error
 #   - "llama3-8b-q4"
 
 # ------------------------------------
+# Optional authenticated chat gateway
+# ------------------------------------
+# Uncomment the block below to enable authenticated chat and discovery.
+# Supply the three environment variables outside YAML. TOKENPLAN_BASE_URL
+# is the HTTPS API root including any version prefix (such as /v1).
+# Verify the upstream model ID, capabilities and example limits first.
+# To run cloud-only, omit the local models and preload_models sections
+# and remove "small" from aliases and clients.
+# Optionally read the variables from a private file beside this config.
+# gateway_env_file: gateway.env
+#
+# providers:
+#   tokenplan:
+#     type: openai_compatible
+#     base_url_env: TOKENPLAN_BASE_URL
+#     api_key_env: TOKENPLAN_API_KEY
+#     connect_timeout: 10
+#     read_timeout: 120
+#     write_timeout: 30
+#     pool_timeout: 5
+#     max_connections: 32
+# remote_models:
+#   - name: glm-5.4
+#     alias: pro           # omit to expose only "glm-5.4" and grant that ID below
+#     provider: tokenplan
+#     operation: chat
+#     context_window: 200000
+#     max_output_tokens: 16384
+#     output_token_field: max_tokens
+#     store_false: forward   # omit only on verified stateless targets
+#     allow: [chat, streaming, tools, usage]
+#     # Add reasoning_history to target and client to replay assistant reasoning.
+#     # Add reasoning separately for verified levels, for example
+#     # reasoning_efforts: [low, high]
+#     privacy: auto       # default, mask cloud requests when a filter is configured
+# aliases:
+#   small: {target: llama3-8b-q4, max_output_tokens: 1024}
+# clients:
+#   interactive:
+#     credential_env: DYNLLM_CLIENT_KEY
+#     aliases: [pro, small]
+#     allow: [chat, streaming, tools, usage]
+#
+# POST /admin/gateway/check and /admin/gateway/reload require an admin key.
+# The single-process Unix gateway CLI also accepts SIGHUP for local reloads.
+# admin_credential_env: DYNLLM_ADMIN_KEY
+# local_credential_env: DYNLLM_LOCAL_KEY
+# A local OpenVINO LLM can grant the service key additional operations.
+# Put service_operations: [responses, kserve] on the physical model.
+# For OCR put interactive: false and allow: [chat, images] under chat
+# and grant images to its chat client. See examples/gateway-stage.yaml.
+# Keep db_path stable to preserve the local ID history across restarts.
+# Trusted LAN migration only. Setting this to true keeps local chat public
+# and local services/admin open unless their keys are set. Only remote
+# models may have gateway profiles or grants in this mode.
+# legacy_local_api: false
+# All remote models discover a single enabled privacy_filter automatically.
+# Cloud masking defaults to on with this backend. The worker loads on first use.
+# Use X-DynLLM-Privacy: off to skip masking for one request unless required.
+# Set privacy: optional on a client, target or alias to make masking opt-in.
+# Specify the physical filter name only to choose between multiple filters.
+# privacy_filter_model: privacy-filter
+# privacy_timeout_seconds: 30
+
+# ------------------------------------
 # Model declarations
 # ------------------------------------
 # Each model has:
-#   name         – unique ID used in API requests (model field)
+#   name         – unique physical ID, public by default
+#   alias        – optional public ID that replaces name in discovery and requests
 #   path         – file (.gguf) or directory (OpenVINO IR) on disk
-#   backend      – "llamacpp", "openvino", "privacy_filter", or "neutronstar"
+#   backend      – "llamacpp", "openvino", "privacy_filter", "neutronstar", or "strata"
 #   model_type   – "llm", "decision", "transcription", "speech",
 #                  "embedding", "rerank", "classification",
 #                  "detection", "segmentation", "ocr",
@@ -101,6 +190,11 @@ log_level: "info"   # debug | info | warning | error
 #                   subprocess (NS3_SPEC is rejected: the server aborts)
 #   extra_args    – extra raw ns-server arguments (list); ns-server exits on
 #                   unknown flags, so keep this minimal
+#
+# Strata extra fields:
+#   strata_config – engine JSON (exe, args, env, sampling) for server_intel.py
+#                   --config; the model's pack/ must sit under 'path'
+#   strata_env    – extra environment variables for the server subprocess
 #
 # OpenVINO extra fields:
 #   ovms_shape    – optional shape hint (e.g. "auto")
@@ -146,6 +240,32 @@ log_level: "info"   # debug | info | warning | error
 #                   Overrides the global idle_timeout_seconds for this model.
 #                   Use -1 or "inf" to never auto-unload (model stays until
 #                   VRAM pressure or manual unload).
+#
+# VRAM lane and loans (optional):
+#   lane          – "big" | "guest" | "cpu" (default: guest).
+#                   big   – a model that takes most of the GPU; it is evicted
+#                           only after every idle guest, and never for a guest
+#                           when it can lend VRAM (see `lease`).
+#                   guest – a smaller model that may borrow VRAM from a lender
+#                           or be evicted to make room for one.
+#                   cpu   – never evicted, never borrows; requires vram_mb: 0.
+#   lease         – "neutronstar": a lane: big model able to lend VRAM through
+#                   its engine's /v1/vram endpoint (NeutronStar ns-server with
+#                   a loanable expert store). While guests need the memory the
+#                   model keeps running on a smaller expert cache; the VRAM is
+#                   returned before the model's next request. `vram_mb` must
+#                   be its FULL footprint (nothing else fits beside it).
+#   lease_hold    – guest only: per-model override of lease_hold_seconds.
+#   lease_release – lender only: "request" (default: VRAM back before each
+#                   big-model request) or "idle" (the big model keeps serving
+#                   at the reduced pool and only takes the VRAM back once the
+#                   guests have been idle for lease_hold).
+#   ram_mb        – host RAM the model needs when loaded (OVMS servers need
+#                   2–3 GB). A guest is admitted only if MemAvailable stays
+#                   above host_ram_reserve_mb after loading it; idle guests
+#                   are evicted to make host RAM room.
+#   cpu_cores     – cpu lane only: list of CPU core IDs the backend process
+#                   is pinned to (e.g. [0, 1]).
 
 models:
   # --- llama.cpp (GGUF) example ---
@@ -386,3 +506,43 @@ models:
     # ns_env:                                # optional NS3_* tuning knobs
     #   NS3_PREFIX_CACHE_BYTES: "8589934592"
     # unload_time: 600
+
+  # --- NeutronStar LLM that lends VRAM to guests (Intel Arc) ---
+  # Same as above, plus `lane: big` + `lease: neutronstar`: the model stays
+  # on the GPU when a guest (OCR, whisper, FLUX, a small LLM, ...) needs
+  # VRAM and there is not enough free. ns-server hands memory back by
+  # dropping cached experts (outputs are unchanged, decode is ~5–30 % slower
+  # while the loan lasts) and reloads them before the big model's next
+  # request. vram_mb is the FULL footprint: the guest is loaded with the
+  # borrowed memory, not beside the big model.
+  # - name: "nemochonk"
+  #   path: "/mnt/models/neutronstar/NemoChonk-Nano-95B"
+  #   backend: neutronstar
+  #   model_type: llm
+  #   vram_mb: 15000
+  #   lane: big
+  #   lease: neutronstar
+  #   # lease_release: idle   # serve at the reduced pool until the guests
+  #   #                      # have been idle for lease_hold_seconds
+  #   # unload_time: -1
+
+  # --- Guest that borrows VRAM from the lender above ---
+  # - name: "whisper-gpu"
+  #   path: "/mnt/models/openvino/whisper-large-v3-int8-ov"
+  #   backend: openvino
+  #   model_type: transcription
+  #   target_device: GPU
+  #   vram_mb: 2500
+  #   ram_mb: 3000            # OVMS host RSS; admission leaves 2 GB free
+  #   lease_hold: 30          # return the VRAM 30 s after the last transcription
+
+  # --- Strata (SYCL engine for Intel Arc) ---
+  # The engine argv (pack, native GGUF, expert cache, context) lives in
+  # strata_config; 'path' is the model dir and must contain pack/tokenizer.
+  # Cold start maps the trunk and fills the VRAM expert tier: budget minutes.
+  # - name: "qwen4-35b-a3b"
+  #   path: "/opt/models/Strata/Qwen4-35B-A3B"
+  #   backend: strata
+  #   model_type: llm
+  #   vram_mb: 14500
+  #   strata_config: "/opt/models/Strata/Qwen4-35B-A3B/strata-qwen4.json"

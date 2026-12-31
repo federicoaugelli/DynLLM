@@ -237,7 +237,7 @@ class DummyVRAM:
     def __init__(self) -> None:
         self.loaded_models: list[str] = []
 
-    async def ensure_loaded(self, model):
+    async def acquire(self, model):
         self.loaded_models.append(model.name)
         return 9123
 
