@@ -17,6 +17,7 @@ import anyio
 import httpx
 from dotenv import dotenv_values
 from fastapi import Request
+from starlette.requests import HTTPConnection
 
 from dynllm.api.remote import Provider
 from dynllm.core.config import ModelType, Settings, load_config
@@ -46,12 +47,24 @@ def reserve_local_names(path: Path, local: set[str], remote: set[str]) -> None:
         local.update(saved)
 
 
+def single_header(request: HTTPConnection, key: str) -> str | None:
+    values = request.headers.getlist(key)
+    if len(values) > 1:
+        raise GatewayError(400, "ambiguous_header", f"Duplicate {key} header.")
+    return values[0] if values else None
+
+
 @dataclass(frozen=True)
 class Session:
     view: ClientView
     revision: str
     metrics_id: str
     bindings: dict[str, str]
+
+    def check_revision(self, request: HTTPConnection) -> None:
+        revision = single_header(request, "X-DynLLM-Revision")
+        if revision is not None and revision != self.revision:
+            raise GatewayError(409, "stale_revision", "Refresh the model catalog.")
 
     def catalog(self):
         data = self.view.catalog(self.revision)
@@ -180,19 +193,27 @@ class Gateway:
                 logger.warning("Failed to close a gateway HTTP pool")
 
     def authenticate(
-        self, request: Request, scope: str, *, optional: bool = False
+        self, request: HTTPConnection, scope: str, *, optional: bool = False
     ) -> Identity | None:
         headers = request.headers.getlist("authorization")
-        if len(headers) == 1:
-            scheme, _, key = headers[0].partition(" ")
-            if scheme.lower() == "bearer" and key.isascii():
-                for identity in self.identities:
-                    if secrets.compare_digest(key, identity.key):
-                        if identity.scope != scope:
-                            raise GatewayError(
-                                403, "forbidden", "Operation is not allowed."
-                            )
-                        return identity
+        value = headers[0] if len(headers) == 1 else ""
+        scheme, _, key = value.partition(" ")
+        return self.authenticate_key(
+            key if scheme.lower() == "bearer" else "", scope, optional=optional
+        )
+
+    def authenticate_key(
+        self, key: str, scope: str, *, optional: bool = False
+    ) -> Identity | None:
+        """Apply the same credential and scope checks to HTTP and browser sockets."""
+        if key and key.isascii():
+            for identity in self.identities:
+                if secrets.compare_digest(key, identity.key):
+                    if identity.scope != scope:
+                        raise GatewayError(
+                            403, "forbidden", "Operation is not allowed."
+                        )
+                    return identity
         if optional:
             return None
         raise GatewayError(
@@ -207,7 +228,7 @@ class GatewayMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
+        if scope["type"] not in ("http", "websocket"):
             return await self.app(scope, receive, send)
         state = scope["app"].state
         generation = state.gateway

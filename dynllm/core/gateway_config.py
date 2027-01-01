@@ -19,6 +19,7 @@ Capability = Literal[
     "usage",
     "thinking_budget",
     "images",
+    "realtime",
 ]
 STANDARD = frozenset(
     {"chat", "streaming", "tools", "reasoning", "reasoning_history", "usage", "images"}

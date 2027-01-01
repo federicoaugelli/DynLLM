@@ -1,6 +1,9 @@
+from types import SimpleNamespace
+
 import httpx
 import pytest
 import yaml
+from fastapi import Request
 
 from dynllm.api.remote import Provider
 from dynllm.main import create_app
@@ -127,3 +130,14 @@ def upstream(monkeypatch):
 
     monkeypatch.setattr(Provider, "client", connect)
     return calls, replies, clients
+
+
+@pytest.fixture
+def local_request():
+    def request(vram, state):
+        app = SimpleNamespace(
+            state=SimpleNamespace(vram_manager=vram, state_manager=state)
+        )
+        return Request({"type": "http", "method": "POST", "headers": [], "app": app})
+
+    return request

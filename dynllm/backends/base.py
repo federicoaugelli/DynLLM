@@ -11,8 +11,8 @@ Two families are provided:
     Runs an external HTTP server (``llama-server``, ``ovms``, …) as a child
     process and proxies inference to it.
 ``InProcessBackend``
-    Loads the model inside the DynLLM process (``privacy_filter``) and
-    answers directly, off-loading blocking work to a thread pool.
+    Answers directly without an HTTP server. The privacy filter runs a
+    local pipeline or delegates classification to a GPU worker over pipes.
 """
 
 from __future__ import annotations
@@ -363,7 +363,7 @@ class SubprocessBackend(Backend):
 
 
 class InProcessBackend(Backend):
-    """Base class for backends whose model lives inside the DynLLM process."""
+    """Base class for backends called directly without a listening port."""
 
     @property
     @abc.abstractmethod

@@ -6,7 +6,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from dynllm.core.config import BackendType, ModelConfig, ModelType, Settings
+from dynllm.core.config import (
+    NEUTRONSTAR_BACKENDS,
+    BackendType,
+    ModelConfig,
+    ModelType,
+    Settings,
+)
 from dynllm.core.gateway_config import (
     AliasConfig,
     ChatTarget,
@@ -63,6 +69,8 @@ class ChatRoute:
             or "reasoning" not in self.allow
         ):
             defaults.pop("reasoning_effort", None)
+        if "realtime" in self.allow:
+            capabilities["realtime"] = True
         if "thinking_budget" in self.allow:
             capabilities["thinking_budget"] = {
                 "min": 0,
@@ -93,6 +101,15 @@ class ChatRoute:
             "defaults": defaults,
             "privacy": self.privacy,
         }
+
+    def require(self, capability: str, param: str | None = None) -> None:
+        if capability not in self.allow:
+            raise GatewayError(
+                403,
+                "capability_denied",
+                f"{capability} is not allowed.",
+                param or capability,
+            )
 
     def filter_required(self, header: str | None) -> bool:
         if header not in (None, "on", "off"):
@@ -141,7 +158,7 @@ def _profile(
     if not remote:
         if target.backend == BackendType.llamacpp:
             physical_window = target.context_size
-        elif target.backend == BackendType.neutronstar:
+        elif target.backend in NEUTRONSTAR_BACKENDS:
             physical_window = target.ns_max_seq or 16384
 
     profiles = (options, alias, client) if client else (options, alias)
@@ -205,7 +222,7 @@ def _profile(
         supported_efforts=options.reasoning_efforts,
         omit_store=options.store_false == "omit",
         interactive=options.interactive,
-        neutronstar=not remote and target.backend == BackendType.neutronstar,
+        neutronstar=not remote and target.backend in NEUTRONSTAR_BACKENDS,
         max_thinking_tokens=thinking,
         defaults=defaults,
         privacy=privacy,
@@ -213,21 +230,53 @@ def _profile(
     )
 
 
-def build_registry(settings: Settings) -> Mapping[str, ClientView]:
-    """Compile and validate once, with no I/O, credentials or runtime model state."""
-    if not settings.clients:
-        raise ValueError("Gateway requires clients")
-    targets = {m.name: m for m in [*settings.models, *settings.remote_models]}
+def _validate_target(
+    name: str, target: ModelConfig | RemoteModelConfig, settings: Settings
+) -> None:
+    """Check engine capabilities before narrowing them for each client."""
+    if isinstance(target, ModelConfig):
+        if (
+            target.model_type != ModelType.llm
+            or target.backend not in settings.enabled_backends
+        ):
+            raise ValueError(f"{name}: expected an enabled local chat model")
+        options = target.chat
+        if "images" in options.allow and target.backend not in (
+            BackendType.openvino,
+            BackendType.llamacpp,
+        ):
+            raise ValueError(f"{name}: backend does not support image input")
+    else:
+        options = target
+    if "realtime" in options.allow and (
+        not isinstance(target, ModelConfig) or target.backend != BackendType.ns_omni
+    ):
+        raise ValueError(f"{name}: realtime requires backend=ns_omni")
+    if "thinking_budget" in options.allow and (
+        not isinstance(target, ModelConfig)
+        or target.backend not in NEUTRONSTAR_BACKENDS
+        or options.max_thinking_tokens is None
+    ):
+        raise ValueError(
+            f"{name}: thinking_budget needs NeutronStar and max_thinking_tokens"
+        )
+    if "reasoning" in options.allow and not options.reasoning_efforts:
+        raise ValueError(f"{name}: declare verified reasoning_efforts")
+
+
+def _public_aliases(
+    settings: Settings, targets: dict[str, ModelConfig | RemoteModelConfig]
+) -> dict[str, AliasConfig]:
+    """Combine inline names and explicit profiles without exposing hidden targets."""
+    granted = {name for client in settings.clients.values() for name in client.aliases}
     if settings.legacy_local_api:
         # A local worker must never have both public and restricted routes.
-        local_names = {m.name for m in settings.models}
-        if any(a.target in local_names for a in settings.aliases.values()) or any(
-            m.public_name in c.aliases
-            for c in settings.clients.values()
-            for m in settings.models
-        ):
+        if any(
+            settings.model_by_name(a.target) for a in settings.aliases.values()
+        ) or any(m.public_name in granted for m in settings.models):
             raise ValueError("legacy_local_api only supports remote gateway profiles")
-        if any(m.chat != ChatTarget() for m in settings.models):
+        default_chat = ChatTarget()
+        if any(m.chat != default_chat for m in settings.models):
             raise ValueError("Local chat policies require disabling legacy_local_api")
     for model in settings.remote_models:
         if model.provider not in settings.providers:
@@ -239,7 +288,6 @@ def build_registry(settings: Settings) -> Mapping[str, ClientView]:
     # name. Never add a second route to a model under its hidden name.
     aliases = dict(settings.aliases)
     profiled = {alias.target for alias in aliases.values()}
-    granted = {name for client in settings.clients.values() for name in client.aliases}
     for model in targets.values():
         if model.name in profiled:
             if model.alias:
@@ -260,6 +308,15 @@ def build_registry(settings: Settings) -> Mapping[str, ClientView]:
     ):
         raise ValueError("Only physical local models can be preloaded")
 
+    return aliases
+
+
+def build_registry(settings: Settings) -> Mapping[str, ClientView]:
+    """Compile and validate once, with no I/O, credentials or runtime model state."""
+    if not settings.clients:
+        raise ValueError("Gateway requires clients")
+    targets = {m.name: m for m in [*settings.models, *settings.remote_models]}
+    aliases = _public_aliases(settings, targets)
     privacy_available = settings.privacy_backend is not None
     if settings.privacy_filter_model and not privacy_available:
         raise ValueError("privacy_filter_model must select an enabled privacy_filter")
@@ -272,30 +329,7 @@ def build_registry(settings: Settings) -> Mapping[str, ClientView]:
         target = targets.get(alias.target)
         if target is None:
             raise ValueError(f"{name}: alias must point directly to a known target")
-        if isinstance(target, ModelConfig):
-            if (
-                target.model_type != ModelType.llm
-                or target.backend not in settings.enabled_backends
-            ):
-                raise ValueError(f"{name}: expected an enabled local chat model")
-            options = target.chat
-            if "images" in options.allow and target.backend not in (
-                BackendType.openvino,
-                BackendType.llamacpp,
-            ):
-                raise ValueError(f"{name}: backend does not support image input")
-        else:
-            options = target
-        if "thinking_budget" in options.allow and (
-            not isinstance(target, ModelConfig)
-            or target.backend != BackendType.neutronstar
-            or options.max_thinking_tokens is None
-        ):
-            raise ValueError(
-                f"{name}: thinking_budget needs NeutronStar and max_thinking_tokens"
-            )
-        if "reasoning" in options.allow and not options.reasoning_efforts:
-            raise ValueError(f"{name}: declare verified reasoning_efforts")
+        _validate_target(name, target, settings)
         _profile(name, alias, target)
 
     views = {}
@@ -304,18 +338,19 @@ def build_registry(settings: Settings) -> Mapping[str, ClientView]:
             raise ValueError(f"{identity}: unknown public model name")
         routes = {}
         for name, alias in aliases.items():
-            if name in client.aliases:
-                route = _profile(
-                    name,
-                    alias,
-                    targets[alias.target],
-                    client,
-                    privacy_available=privacy_available,
+            if name not in client.aliases:
+                continue
+            route = _profile(
+                name,
+                alias,
+                targets[alias.target],
+                client,
+                privacy_available=privacy_available,
+            )
+            if route.privacy != "optional" and not privacy_available:
+                raise ValueError(
+                    f"{name}: privacy policy needs one enabled privacy_filter or an explicit privacy_filter_model"
                 )
-                if route.privacy != "optional" and not privacy_available:
-                    raise ValueError(
-                        f"{name}: privacy policy needs one enabled privacy_filter or an explicit privacy_filter_model"
-                    )
-                routes[name] = route
+            routes[name] = route
         views[identity] = ClientView(MappingProxyType(routes))
     return MappingProxyType(views)

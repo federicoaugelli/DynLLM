@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+from importlib.util import find_spec
 from pathlib import Path
 
 from dynllm.core.config import BackendType, Settings
@@ -40,9 +41,9 @@ _INSTALL_HINTS: dict[BackendType, str] = {
         "  Or set 'backend.ovms_binary' in your config to the full path."
     ),
     BackendType.privacy_filter: (
-        "privacy_filter backend requires the 'transformers' and 'torch' packages.\n"
-        "  Install them into your DynLLM environment:\n"
-        "    uv pip install transformers torch\n"
+        "privacy_filter requires transformers, accelerate and torch.\n"
+        "  Install a PyTorch build for the selected device, then run:\n"
+        "    uv pip install transformers accelerate\n"
         "  The model will be auto-downloaded from HuggingFace on first load."
     ),
     BackendType.neutronstar: (
@@ -54,6 +55,12 @@ _INSTALL_HINTS: dict[BackendType, str] = {
         "  Requires the OpenVINO runtime and Intel GPU compute-runtime.\n"
         "  Or set 'backend.neutronstar_binary' in your config to the full path."
     ),
+    BackendType.ns_omni: (
+        "ns-omni not found on PATH.\n"
+        "  Build the NeutronStar full-duplex omni server from the NeutronStar repo:\n"
+        "    cargo build --release --bin ns-omni\n"
+        "  Or set 'backend.ns_omni_binary' in your config to the full path."
+    ),
     BackendType.strata: (
         "Strata server wrapper not found.\n"
         "  Build the SYCL engine under /opt/strata (docs/QWEN4_35B.md there):\n"
@@ -62,7 +69,7 @@ _INSTALL_HINTS: dict[BackendType, str] = {
         "  The engine needs oneAPI's SYCL runtime and the vendored Level Zero\n"
         "  loader under /opt/strata/l0/lib."
     ),
-    }
+}
 
 
 def detect_execution_backends() -> list[str]:
@@ -109,24 +116,20 @@ def check_backends(settings: Settings) -> None:
         BackendType.llamacpp: settings.backend.llamacpp_binary,
         BackendType.openvino: settings.backend.ovms_binary,
         BackendType.neutronstar: settings.backend.neutronstar_binary,
+        BackendType.ns_omni: settings.backend.ns_omni_binary,
         BackendType.strata: settings.backend.strata_binary,
     }
 
     for backend_type in settings.enabled_backends:
         if backend_type == BackendType.privacy_filter:
-            try:
-                import transformers  # noqa: F401
-                import torch  # noqa: F401
-
-                logger.info(
-                    "Backend 'privacy_filter' packages found: transformers, torch"
-                )
-            except ImportError as exc:
-                hint = _INSTALL_HINTS.get(backend_type, "")
+            # Keep the optional inference libraries lazy until the first request.
+            packages = ("transformers", "accelerate", "torch")
+            missing = [name for name in packages if find_spec(name) is None]
+            if missing:
                 logger.warning(
-                    "Backend 'privacy_filter' missing package: %s\n%s",
-                    exc.name,
-                    hint,
+                    "Backend 'privacy_filter' missing packages: %s\n%s",
+                    ", ".join(missing),
+                    _INSTALL_HINTS[backend_type],
                 )
             continue
 

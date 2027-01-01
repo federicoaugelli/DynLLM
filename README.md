@@ -1,31 +1,15 @@
 # DynLLM
 
-Agnostic OpenAI-compatible proxy for dynamic model loading and unloading.
+DynLLM serves local models and OpenAI-compatible HTTPS providers through one
+API. Each client sees its own model catalog. Local workers load on demand,
+share a VRAM budget and unload when idle. Remote requests can use a local
+privacy filter.
 
-DynLLM sits between your OpenAI-compatible client (OpenWebUI, LangChain, curl, …) and
-your OpenAI-compatible HTTPS providers or local inference backends (llama.cpp, OpenVINO Model Server, NeutronStar, plus an
-in-process PII privacy filter). It automatically loads models on demand, tracks VRAM
-usage, evicts models when memory is tight, and unloads idle models after a configurable
-timeout.
-
----
-
-## Features
-
-- **[Authenticated chat gateway](#authenticated-chat-gateway)** – per-client aliases for local and online models, a shared catalog, streamed tool calls and optional privacy masking
-- **OpenAI-compatible API** – `/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/audio/transcriptions`, `/v1/audio/translations`, `/v1/audio/speech`, `/v1/images/generations`, `/v1/embeddings`, `/v1/rerank`, `/v1/systemone`, `/v1/models`
-- **litellm guardrail API** – `/beta/litellm_basic_guardrail_api` for PII masking via the in-process privacy filter
-- **Dynamic loading** – models are started on first request and stopped when idle
-- **VRAM budgeting** – LIFO eviction keeps total GPU memory within a configured limit
-- **VRAM loans** – a `lane: big` model with a `lease` (NeutronStar) stays on the GPU and lends spare VRAM to guest models (OCR, ASR, image generation, small LLMs) instead of being evicted; the VRAM is returned before the big model's next request
-- **Multi-backend** – supports llama.cpp (GGUF), OpenVINO Model Server (IR: LLM, ASR, TTS, image generation and CV), the `privacy_filter` PII-masking backend, and NeutronStar (`ns-server`, MoE inference for Intel Arc)
-- **Per-model idle timeout** – override the global timeout per model, or set `inf`/`-1` to never auto-unload
-- **Startup preloading** – specify models to load when DynLLM starts
-- **Safe mid-generation** – idle and memory-pressure eviction skip active requests, including streams. The [lender priority rule](#vram-loans-big-model--guests) applies when a lender reclaims VRAM
-- **Persistent state** – SQLite database survives restarts; stale states are healed on startup
-- **systemd integration** – ships with a ready-made unit file and installer script
-
----
+- [Configure workers](#configuration) and [manage memory](#how-it-works)
+- [Set up authenticated chat](#authenticated-chat-gateway) and [reload keys and permissions](#gateway-hot-reload)
+- [API examples](#api-reference) and [gateway endpoint matrix](docs/gateway-v2.md)
+- [Realtime audio and video](docs/realtime-omni.md) and [Pi integration](pi/README.md)
+- [Deploy with systemd](#systemd-deployment) and [run the tests](docs/gateway-v2.md#testing)
 
 ## Requirements
 
@@ -33,37 +17,34 @@ timeout.
 - For [remote chat only](#authenticated-chat-gateway), supply an HTTPS provider and credentials. Local inference needs the corresponding backend installed.
   - **llama.cpp** – build `llama-server` from [ggerganov/llama.cpp](https://github.com/ggerganov/llama.cpp)
   - **OpenVINO Model Server** – see the [OVMS installation guide](https://docs.openvino.ai/2024/ovms_docs_deploying_server.html). ASR, TTS and image generation require a recent OVMS build (Kokoro TTS needs 2026.3+).
-  - **Privacy filter** (optional, `backend: privacy_filter`) – needs the `transformers` and `torch` Python packages
+  - **Privacy filter** (optional, `backend: privacy_filter`) – needs `transformers`, `accelerate` and a build of `torch` for the selected device
   - **NeutronStar** (optional, `backend: neutronstar`) – build `ns-server` from the NeutronStar
     project (`cargo build --release --bin ns-server`, optionally `scripts/deploy.sh`); it needs
     the OpenVINO runtime and Intel GPU compute-runtime on the host
+  - **Realtime** (`backend: ns_omni`) – build `ns-omni` and configure the [model and sidecars](docs/realtime-omni.md)
   - **Strata** (optional, `backend: strata`) – SYCL engine for Intel Arc; build it under `/opt/strata`
     and point `backend.strata_binary` at its `run-server.sh`, which sources oneAPI's `setvars` and
     puts the vendored Level Zero loader first (the stock 1.16 loader segfaults the 2026.2 runtime)
 
 ---
 
-## Quick Start
+## Quick start
+
+From the checkout, create a local configuration and keep only the workers
+you intend to serve. Adjust paths, devices and memory budgets in
+`config.yaml` before starting the proxy.
 
 ```bash
-# 1. Clone and install
-git clone https://github.com/youruser/DynLLM
-cd DynLLM
-uv sync
-
-# 2. Create a config
-cp config.example.yaml config.yaml
-# Edit config.yaml – set total_vram_mb, add your models
-
-# 3. Run
-uv run dynllm
-# or with an explicit config path:
-uv run dynllm --config /path/to/config.yaml
+uv sync --locked
+cp -n config.example.yaml config.yaml
+# Edit config.yaml before running the next commands.
+uv run dynllm --config config.yaml --check-config
+uv run dynllm --config config.yaml --host 127.0.0.1
 ```
 
-The proxy starts on `http://0.0.0.0:8000` by default.
-
----
+The example binds to all interfaces on port 8000 by default. The command
+above limits access to loopback. Local deployments without a gateway
+allow anonymous inference and administration.
 
 ## Authenticated chat gateway
 
@@ -84,18 +65,20 @@ remote_models:
     provider: tokenplan
     context_window: 200000
     max_output_tokens: 16384
-    allow: [chat, streaming, tools, usage]
+    allow: [chat, streaming, tools, usage, reasoning, reasoning_history]
+    reasoning_efforts: [high, max]
   - name: glm-5.4
     provider: tokenplan
     operation: chat
     context_window: 200000
     max_output_tokens: 16384
-    allow: [chat, streaming, tools, usage]
+    allow: [chat, streaming, tools, usage, reasoning, reasoning_history]
+    reasoning_efforts: [low, high, max]
 clients:
   interactive:
     credential_env: DYNLLM_CLIENT_KEY
     aliases: [deepseek-v4-flash, glm-5.4]
-    allow: [chat, streaming, tools, usage]
+    allow: [chat, streaming, tools, usage, reasoning, reasoning_history]
 ```
 
 Set `TOKENPLAN_BASE_URL` to the provider's HTTPS API root including its version
@@ -128,7 +111,7 @@ curl -N http://127.0.0.1:8000/v1/chat/completions \
 ### Routing and access
 
 See the [versioned endpoint matrix and acceptance tests](docs/gateway-v2.md),
-[isolated staging example](examples/gateway-stage.yaml) and
+[multi-client example](examples/gateway-stage.yaml) and
 [optional Pi integration](pi/README.md).
 
 - Each local or remote model has one public ID by default. If `alias` is set,
@@ -215,7 +198,10 @@ The gateway accepts text messages and function calls. A target enables
 `tools`, `usage` (stream options) or `reasoning` with verified
 `reasoning_efforts`. Put these fields on the remote model or under a local
 model's `chat` section. The alias and client can narrow access. An omitted
-alias `allow` inherits standard capabilities. For NeutronStar only, explicitly
+alias `allow` inherits standard capabilities. Pi reads the available levels
+from `/v1/catalog`. Run `/dynllm-refresh` in Pi after a gateway reload to
+refresh the selector immediately. Pi displays `none` as `off`.
+For NeutronStar only, explicitly
 allow `thinking_budget` on the target, alias and client and set
 `max_thinking_tokens` on the target.
 
@@ -332,7 +318,9 @@ complete anonymity.
 
 ## Configuration
 
-Copy `config.example.yaml` to `config.yaml` and adjust as needed.
+See [config.example.yaml](config.example.yaml) for worker definitions and
+[examples/gateway-stage.yaml](examples/gateway-stage.yaml) for a mixed catalog
+with per-client grants. Replace example paths, limits and credentials before use.
 
 ### Top-level settings
 
@@ -345,7 +333,7 @@ Copy `config.example.yaml` to `config.yaml` and adjust as needed.
 | `lease_hold_seconds` | `60` | How long a guest may keep VRAM borrowed from a lending `lane: big` model after its last request |
 | `lease_wait_seconds` | `60` | How long a big-model request waits for busy guests before they are unloaded anyway |
 | `host_ram_reserve_mb` | `2048` | Free host RAM that must remain after a guest declaring `ram_mb` is admitted |
-| `enabled_backends` | `[llamacpp, openvino]` | Active backends (`llamacpp`, `openvino`, `privacy_filter`, `neutronstar`, `strata`) |
+| `enabled_backends` | `[llamacpp, openvino]` | Active backends (`llamacpp`, `openvino`, `privacy_filter`, `neutronstar`, `ns_omni`, `strata`) |
 | `models_dir` | — | Optional base dir for relative model paths |
 | `db_path` | `dynllm_state.db` | SQLite state database path |
 | `log_level` | `info` | `debug` / `info` / `warning` / `error` |
@@ -358,6 +346,7 @@ Copy `config.example.yaml` to `config.yaml` and adjust as needed.
 | `llamacpp_binary` | `llama-server` | Path or name of the llama-server binary |
 | `ovms_binary` | `ovms` | Path or name of the OVMS binary |
 | `neutronstar_binary` | `ns-server` | Path or name of the NeutronStar `ns-server` binary |
+| `ns_omni_binary` | `ns-omni` | NeutronStar realtime worker |
 | `strata_binary` | `/opt/strata/run-server.sh` | Strata server wrapper (sources oneAPI `setvars`, vendored L0 loader first) |
 | `port_range_start` | `9100` | Start of port range for backend subprocesses |
 | `port_range_end` | `9200` | End of port range for backend subprocesses |
@@ -369,10 +358,11 @@ Copy `config.example.yaml` to `config.yaml` and adjust as needed.
 | `name` | yes | Physical ID used for model loading, management and backend requests |
 | `alias` | no | Public ID replacing `name` in discovery and inference requests |
 | `path` | yes | Path to the `.gguf` file, OpenVINO IR directory, or local Hugging Face model directory |
-| `backend` | yes | `llamacpp`, `openvino`, `privacy_filter`, `neutronstar`, or `strata` |
-| `model_type` | no | `llm`, `decision`, `transcription`, `speech`, `image_generation`, `embedding`, `rerank`, `classification`, `detection`, `segmentation`, `ocr`. Default: `llm`. Note: `decision` (System One / JEV-compatible) is served by `backend: llamacpp`; `speech` (Kokoro TTS) and `transcription` (Whisper ASR) are served by `backend: openvino`; `classification` is reserved for `backend: privacy_filter` |
+| `backend` | yes | `llamacpp`, `openvino`, `privacy_filter`, `neutronstar`, `ns_omni`, or `strata` |
+| `model_type` | no | `llm`, `decision`, `transcription`, `speech`, `image_generation`, `embedding`, `rerank`, `classification`, `detection`, `segmentation`, `ocr`. Default: `llm`. Note: `decision` (System One / JEV-compatible) is served by `backend: llamacpp`; `speech` (Kokoro TTS) and `transcription` (Whisper ASR) are served by `backend: openvino`; `classification` is supported by OpenVINO and the privacy filter |
 | `vram_mb` | yes | Estimated VRAM in MB when loaded (used for eviction math) |
-| `target_device` | no | OpenVINO target device (`CPU`, `GPU`, `NPU`). Default: `CPU` |
+| `target_device` | no | OpenVINO uses `CPU` (default), `GPU` or `NPU`. The privacy filter accepts `XPU`, `CUDA`, `CPU` or `AUTO`. It defaults to `CPU` with zero VRAM and `AUTO` otherwise |
+| `privacy_env` | no | Environment overrides for the XPU or CUDA privacy worker, for example a private GPU runtime library path |
 | `n_gpu_layers` | no | llama.cpp only – GPU layers (`-1` = all). Default: `-1` |
 | `context_size` | no | llama.cpp only – context window size. Default: `4096` |
 | `mmproj` | no | llama.cpp only – path to a multimodal projector GGUF (`--mmproj`); needed for vision/audio decision models such as Clef |
@@ -392,8 +382,8 @@ Copy `config.example.yaml` to `config.yaml` and adjust as needed.
 | `max_num_batched_tokens` | no | openvino LLM only – max tokens per scheduler step |
 | `dynamic_split_fuse` | no | openvino LLM only – split prefill/decode across batches (default: enabled in OVMS) |
 | `model_distribution_policy` | no | openvino LLM only – `TENSOR_PARALLEL` or `PIPELINE_PARALLEL` for multi-device setups |
-| `ns_max_seq` | no | neutronstar only – KV capacity passed to `ns-server --max-seq` (server default: 16384) |
-| `ns_env` | no | neutronstar only – `NS3_*` tuning variables exported to the `ns-server` subprocess (e.g. `{NS3_MAX_SEQ: "8192"}`); `NS3_SPEC` is rejected |
+| `ns_max_seq` | no | `neutronstar` and `ns_omni` – KV capacity passed via `--max-seq` (server default: 16384) |
+| `ns_env` | no | `neutronstar` and `ns_omni` – `NS3_*` tuning variables exported to the worker (e.g. `{NS3_MAX_SEQ: "8192"}`); `NS3_SPEC` is rejected |
 | `strata_config` | no | strata only – engine JSON (`exe`, `args`, `env`, `sampling`) passed to `server_intel.py --config`; the model's `pack/` must sit under `path` |
 | `strata_env` | no | strata only – extra environment variables for the Strata server subprocess |
 | `unload_time` | no | Per-model idle timeout (seconds). Overrides `idle_timeout_seconds`. Use `-1`, `inf`, `infinity`, or `never` to never auto-unload |
@@ -404,93 +394,13 @@ Copy `config.example.yaml` to `config.yaml` and adjust as needed.
 | `ram_mb` | no | Host RAM the model needs when loaded (OVMS servers need 2–3 GB). The model is admitted only if `MemAvailable − ram_mb ≥ host_ram_reserve_mb`; idle guests are evicted to make room |
 | `cpu_cores` | no | `lane: cpu` only – CPU core IDs the backend process is pinned to (e.g. `[0, 1]`) |
 
-### Example config
-
-```yaml
-server:
-  host: "0.0.0.0"
-  port: 8000
-
-total_vram_mb: 7500
-idle_timeout_seconds: 300
-
-enabled_backends:
-  - llamacpp
-  - openvino
-  - privacy_filter
-
-backend:
-  llamacpp_binary: "llama-server"
-  ovms_binary: "ovms"
-  port_range_start: 9100
-  port_range_end: 9200
-
-# Load this model immediately at startup
-preload_models:
-  - "llama3-8b-q4"
-
-models:
-  - name: "llama3-8b-q4"
-    path: "/mnt/models/gguf/Meta-Llama-3-8B-Instruct.Q4_K_M.gguf"
-    backend: llamacpp
-    model_type: llm
-    vram_mb: 5500
-    n_gpu_layers: -1
-    context_size: 4096
-
-  - name: "phi3-mini-ov"
-    path: "/mnt/models/openvino/phi-3-mini-4k-instruct-ov"
-    backend: openvino
-    model_type: llm
-    target_device: GPU
-    vram_mb: 4096
-    ovms_shape: "auto"
-    unload_time: -1   # keep this model loaded permanently
-
-  - name: "whisper-large-v3-ov"
-    path: "/mnt/models/openvino/whisper-large-v3-int8-ov"
-    backend: openvino
-    model_type: transcription
-    target_device: CPU
-    vram_mb: 0
-
-  # Kokoro TTS via OVMS (text2speech task), exposed at /v1/audio/speech
-  - name: "kokoro-ov"
-    path: "/mnt/models/openvino/Kokoro-82M-int8-ov"
-    backend: openvino
-    model_type: speech
-    target_device: CPU
-    vram_mb: 0
-
-  # In-process privacy filter for PII masking (litellm guardrail API)
-  - name: "privacy-filter"
-    path: "/mnt/models/privacy-filter"   # local copy of openai/privacy-filter
-    backend: privacy_filter
-    model_type: classification
-    vram_mb: 1024
-    unload_time: -1                      # keep loaded
-
-  # OpenVINO LLM with speculative decoding and KV cache optimization
-  - name: "codellama-7b-sd"
-    path: "/mnt/models/openvino/codellama-7b-instruct-ov"
-    backend: openvino
-    model_type: llm
-    target_device: GPU
-    vram_mb: 12000
-    draft_model: "/mnt/models/openvino/llama-135m-draft-ov"
-    draft_model_vram_mb: 500
-    kv_cache_precision: u8
-    cache_size: 8
-    enable_prefix_caching: true
-    max_num_seqs: 128
-```
-
----
-
 ## API Reference
 
-DynLLM exposes a standard OpenAI-compatible REST API. Point any OpenAI client at
-`http://<host>:<port>` and use the model `name` values from your local config. In [gateway mode](#authenticated-chat-gateway), use the authorized aliases and credentials described above.
+The examples below use direct local access. Use the model's `alias` when
+set, otherwise its `name`. In [gateway mode](#authenticated-chat-gateway)
+use the [credential and public ID for each operation](docs/gateway-v2.md#endpoint-matrix).
+The [realtime guide](docs/realtime-omni.md) covers WebSocket authentication,
+the OpenAI dialects and the native `ns-omni` protocol.
 
 ### `GET /v1/models`
 
@@ -614,7 +524,7 @@ Requires a llama.cpp build with decision-model support (PR #29818, merged 2026-1
 
 ### `POST /beta/litellm_basic_guardrail_api`
 
-litellm [Generic Guardrail API](https://docs.litellm.ai/docs/proxy/guardrails) contract for PII masking. It accepts texts and returns masked versions through the in-process `privacy_filter` backend. Configure it as a litellm guardrail:
+litellm [Generic Guardrail API](https://docs.litellm.ai/docs/proxy/guardrails) contract for PII masking. It accepts texts and returns masked versions through the local `privacy_filter` backend. Configure it as a litellm guardrail:
 
 ```yaml
 # litellm config.yaml
@@ -688,8 +598,7 @@ curl -X POST http://localhost:8000/admin/models/unload \
 
 ### Load on demand
 
-Local model execution follows these steps for configured endpoints (`/v1/chat/completions`, `/v1/responses`, `/v1/completions`, `/v1/audio/*`, `/v1/images/generations`, `/v1/embeddings`, `/v1/rerank`, `/v1/systemone`, `/v2/models/*`):
-1. DynLLM looks up the model in the config by name.
+1. DynLLM resolves the authorized public ID to a physical worker.
 2. Before evicting models, DynLLM checks the server executable, model paths and
    whether the model fits the total VRAM budget.
 3. DynLLM borrows VRAM when possible or evicts idle models, guests first.
@@ -707,20 +616,17 @@ loans. The idle clock starts when the last request finishes. A per-model
 `unload_time` overrides `idle_timeout_seconds`. The scheduler rechecks the
 timestamp and active requests under the same lock used for model admission.
 
-### Per-model `unload_time`
+For guests, `unload_time` also frees host RAM when the model runs on CPU
+or fits in free VRAM. A guest using borrowed VRAM can be unloaded sooner
+when its `lease_hold` expires or the lender reclaims the memory.
 
-Set `unload_time: -1` (or `inf`, `infinity`, `never`) on a model to keep it
-permanently in VRAM unless VRAM pressure forces eviction or you manually unload
-it via `/admin/models/unload`.
+Set `unload_time: -1` (or `inf`, `infinity`, `never`) to disable the idle
+timer. Lease expiry, pressure eviction and manual unload still apply.
 
 ### Startup preloading
 
 List model names under `preload_models:` to have them loaded before the proxy
 starts accepting traffic. This reduces first-request latency.
-
-### Startup backend logging
-
-At startup DynLLM logs the available torch execution backends detected in the runtime, for example `['cpu', 'xpu']` or `['cpu', 'cuda']`. This helps verify that the installed torch build matches the hardware backend you expect to use.
 
 ### VRAM eviction (LIFO)
 
@@ -736,44 +642,34 @@ filter runs on CPU. The normal idle timeout still applies.
 
 ### VRAM loans (big model + guests)
 
-A model declared with `lane: big` and `lease: neutronstar` is a **lender**: a large
-model that should stay on the GPU while smaller **guests** (OCR, Whisper, FLUX, a small
-LLM, …) come and go. Its `vram_mb` is the full GPU footprint it has when nothing else
-is loaded, so a guest never fits beside it "for free".
+A NeutronStar model with `lane: big` and `lease: neutronstar` can shrink
+its expert cache to make space for guests. Set `vram_mb` to its full footprint.
+DynLLM requests the shortfall via `POST /v1/vram`. Multiple guests can share
+one loan, including space left by the engine's allocation granularity.
 
-When a guest needs VRAM and not enough is free, DynLLM asks the lender's engine
-(`POST /v1/vram` on `ns-server`) to hand memory back — the model only drops cached
-experts, keeps running and produces identical outputs (decode is ~5–30 % slower while
-the loan lasts). The guest is then loaded in the borrowed memory and recorded as a
-borrower. Several guests can share one loan; each new one borrows exactly the missing
-amount.
+| Event | Policy |
+|---|---|
+| Request for the lender, `lease_release: request` (default) | Wait up to `lease_wait_seconds` for busy borrowers, then unload them even if still active. Refill the pool before forwarding. |
+| Request for the lender, `lease_release: idle` | Serve with a smaller pool while guests remain active or within their hold time. |
+| Guest idle | Unload each borrower after its own `lease_hold` or the global `lease_hold_seconds`. |
+| Last borrower leaves or fails to start | Return the VRAM as soon as the lender is idle. |
+| Engine reaches its floor | Evict eligible idle guests or return 503 with `Retry-After`. Only another big model can displace the lender. |
+| Proxy restart | Query `GET /v1/vram` and reconcile loans with the worker. |
 
-What happens next:
+Inspect the current loan and host memory with `GET /admin/vram`.
 
-- **Big-model request** (`lease_release: request`, the default) – the lender's VRAM is
-  given back *before* the request is forwarded: guests that are idle are unloaded,
-  busy guests get up to `lease_wait_seconds` to finish (then they are unloaded anyway –
-  the big model has priority), and the pool is refilled (~1–7 s). With
-  `lease_release: idle` the request is served at the reduced pool instead and the VRAM
-  is only taken back once the guests have been idle for `lease_hold`.
-- **Idle guests** – each borrower has its own timer, set by `lease_hold` or
-  `lease_hold_seconds`. Guests that use spare space from a rounded allocation
-  also count as borrowers.
-- **Guest unload or failure** – after the last borrower leaves, DynLLM returns
-  the VRAM as soon as the lender is idle.
-- **Lender eviction** – a lender is never evicted for a guest. If another big model
-  (e.g. a Strata model) needs the GPU, the lender is unloaded together with its
-  borrowers, as before.
-- **Limits** – the lender keeps a floor of resident experts and refuses to lend below
-  it; the guest then gets `503` with `Retry-After` (or an idle guest is evicted first).
-  A guest that declares `ram_mb` is also subject to the host RAM check
-  (`host_ram_reserve_mb`), since the lender's pinned host tier leaves little RAM for
-  guests.
-- **Restart** – the loan lives in the engine, not in DynLLM's database. On startup
-  DynLLM asks every lender for its pool state (`GET /v1/vram`) and returns any VRAM a
-  previous proxy process had borrowed.
+### Host RAM
 
-`GET /admin/vram` shows the ledger and the active loan.
+When a model declares `ram_mb`, DynLLM checks Linux `MemAvailable` against
+the requested amount plus `host_ram_reserve_mb` before loading. A missing
+estimate or unavailable memory reading skips this check. A VRAM loan does
+not reserve host RAM. Account for peak loading memory, pinned buffers and
+concurrent workers when setting the budget.
+
+Manual NeutronStar processes and benchmarks can compete with managed
+workers. Shared reservations across launchers, recovery after crashes and
+coordination of container and host limits remain open work. Use separate
+time slots for competing workloads until those controls are available.
 
 ### State persistence
 
@@ -795,7 +691,8 @@ reservation until a subsequent unload succeeds.
 sudo bash systemd/install.sh
 ```
 
-The installer:
+The installer performs these steps.
+
 1. Creates a `dynllm` system user
 2. Copies the project to `/opt/dynllm`
 3. Runs `uv sync --frozen`
@@ -843,13 +740,15 @@ lines in `systemd/dynllm.service`.
   - `speech`: a tiny synthesis POST to `/v3/audio/speech`.
   - `image_generation`: an OPTIONS probe against `/v3/images/generations`.
 
-### Privacy filter (in-process)
+### Privacy filter
 
-- Serves `model_type: classification` with `backend: privacy_filter`. Loads `openai/privacy-filter` (or a local copy) via the Hugging Face `token-classification` pipeline directly inside the proxy process.
+- Serves `model_type: classification` with `backend: privacy_filter`. Loads `openai/privacy-filter` (or a local copy) via the Hugging Face `token-classification` pipeline.
+- With `target_device: XPU` or `CUDA`, DynLLM starts a local worker on demand. It exchanges text and spans with the proxy over private pipes. Unloading stops the worker and releases host memory held by the GPU runtime before returning borrowed VRAM. The next request pays the cold start cost.
+- `CPU` and `AUTO` keep the pipeline in the proxy process. Only `AUTO` probes PyTorch devices at proxy startup. `AUTO` allows Transformers to split the model across devices, including host RAM.
 - Detects PII entities (`private_person`, `private_email`, `private_phone`, `private_address`, `private_url`, `private_date`, `account_number`, `secret`, …).
 - Mask strategies: `replace` (category tag such as `[EMAIL]`), `redact` (`[REDACTED]`), `hash` (`[REDACTED_<hash>]`).
 - Consumed by litellm through `POST /beta/litellm_basic_guardrail_api`.
-- Requires the `transformers` and `torch` packages in the DynLLM environment.
+- Install `transformers`, `accelerate` and a compatible build of `torch` in the DynLLM environment. To keep all weights on the first Intel GPU, use `target_device: XPU`. For NVIDIA, use `CUDA`. Both require a positive `vram_mb` budget and fail to load if the device is unavailable. Allow room for activations at the expected input length.
 
 ### NeutronStar
 

@@ -374,7 +374,7 @@ async def test_concurrent_requests_share_a_single_load_and_block_eviction(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("timeout, expected", [(False, 502), (True, 504)])
 async def test_upstream_transport_failure_releases_request(
-    setup_manager, monkeypatch, timeout, expected
+    setup_manager, monkeypatch, timeout, expected, local_request
 ):
     import httpx
     from fastapi import HTTPException
@@ -385,10 +385,8 @@ async def test_upstream_transport_failure_releases_request(
     monkeypatch.setattr(routes, "forward_request", AsyncMock(side_effect=error))
     with pytest.raises(HTTPException) as exc:
         await routes._proxy_model_request(
-            None,
+            local_request(manager, state),
             model_cfg=model(),
-            vram=manager,
-            state=state,
             path="v1/chat/completions",
             body=b"{}",
         )

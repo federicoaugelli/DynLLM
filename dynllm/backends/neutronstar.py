@@ -150,8 +150,7 @@ class NeutronStarBackend(SubprocessBackend):
             while asyncio.get_event_loop().time() < deadline:
                 if self._proc is not None and self._proc.returncode is not None:
                     logger.warning(
-                        "ns-server for '%s' died while waiting for readiness "
-                        "(exit %s)",
+                        "ns-server for '%s' died while waiting for readiness (exit %s)",
                         model.name,
                         self._proc.returncode,
                     )
@@ -268,3 +267,30 @@ class NeutronStarBackend(SubprocessBackend):
             status_code=status,
             kind=kind,
         )
+
+
+class NsOmniBackend(NeutronStarBackend):
+    """Backend that manages one ``ns-omni`` full-duplex subprocess per model.
+
+    Inherits ``ns-server``'s CLI shape (``--model``, ``--host``, ``--port``,
+    ``--alias``, ``--max-seq``), ``/health`` readiness polling, and dynamic
+    expert-pool VRAM lending (``GET/POST /v1/vram``), while adding native
+    ``WS /v1/realtime`` full-duplex audio/video/speech serving.
+    """
+
+    supports_realtime = True
+
+    def __init__(self, binary: str = "ns-omni") -> None:
+        SubprocessBackend.__init__(
+            self,
+            binary=binary,
+            install_hint=(
+                "ns-omni binary not found. Build NeutronStar "
+                "(`cargo build --release --bin ns-omni`) or set "
+                "backend.ns_omni_binary to an absolute executable path."
+            ),
+        )
+
+    @property
+    def backend_type(self) -> BackendType:
+        return BackendType.ns_omni

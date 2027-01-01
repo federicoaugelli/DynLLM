@@ -65,7 +65,7 @@ class ChatMetrics:
             prompt = usage.get("prompt_tokens_details")
             if isinstance(prompt, dict) and "cached_tokens" in prompt:
                 self.cached_tokens = _tokens(prompt["cached_tokens"])
-            if self.backend == "neutronstar" and isinstance(prompt, dict):
+            if self.backend in ("neutronstar", "ns_omni") and isinstance(prompt, dict):
                 self.evaluated_tokens = _tokens(prompt.get("evaluated_tokens"))
                 source = prompt.get("cache_source")
                 self.cache_source = None
@@ -128,7 +128,7 @@ class ChatMetrics:
                     "ns_evaluated_tokens": self.evaluated_tokens,
                     "ns_cache_source": self.cache_source,
                 }
-                if self.backend == "neutronstar"
+                if self.backend in ("neutronstar", "ns_omni")
                 else {}
             ),
         }

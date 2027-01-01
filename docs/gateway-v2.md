@@ -1,6 +1,8 @@
 # DynLLM API contract v2
 
-Tested 2026-12-31 with a loopback gateway, simulated local workers and a simulated HTTPS provider. The catalog wire schema remains version 1. Its added fields are optional for older clients. The [staging file](../examples/gateway-stage.yaml) uses fixture paths and example limits. A successful protocol test does not certify a particular model's behavior, retention policy or context size.
+The catalog wire schema remains version 1. New fields are optional for older clients.
+Use the [multi-client configuration](../examples/gateway-stage.yaml) as an example.
+Verify model capabilities, limits and retention policies with the provider.
 
 ## Endpoint matrix
 
@@ -12,6 +14,7 @@ Tested 2026-12-31 with a loopback gateway, simulated local workers and a simulat
 | GET /v1/models/{id} | Chat | T | T | Same view as list, including IDs containing slashes. Hidden IDs return 404 |
 | GET /v1/catalog | Chat | T | T | Optional, revision and per-alias target binding, controls, limits, ETag |
 | POST /v1/chat/completions | Chat | T | T | JSON or SSE. OpenVINO uses /v3, other local engines use /v1 |
+| WS /v1/realtime | Chat | T | – | Explicit realtime grant on [ns_omni](realtime-omni.md). OpenAI or native protocol |
 | POST /v1/completions | Service | N | – | Explicit LLM grant on OpenVINO or llama.cpp |
 | POST /v1/embeddings | Service | N | – | Embedding model or explicit LLM grant |
 | POST /v1/audio/transcriptions, /v1/audio/translations | Service | N | – | OpenVINO transcription, multipart model and file |
@@ -28,7 +31,7 @@ Service routes use the local model's public name or inline alias. Multiple chat 
 
 ### Responses
 
-POST /v1/responses forwards to OpenVINO /v3/responses for a model with `service_operations: [responses]`. Use a service key and the public ID. The exclusive contract accepts `model`, `input` (text or a list of blocks) and `stream`. Extra top-level fields are rejected. There is no remote Responses adapter or translation into chat. Local legacy installations retain their existing OpenVINO pass-through. The SDK test verifies a buffered response including `error: null`. A live OpenVINO Responses stream remains an integration check.
+POST /v1/responses forwards to OpenVINO /v3/responses for a model with `service_operations: [responses]`. Use a service key and the public ID. The exclusive contract accepts `model`, `input` (text or a list of blocks) and `stream`. Extra top-level fields are rejected. There is no remote Responses adapter or translation into chat. Local legacy installations retain their existing OpenVINO pass-through.
 
 ### Chat fields
 
@@ -59,9 +62,13 @@ Chat failures use `error.message`, `type`, `param` and `code`. A field name is r
 
 The proxy reports elapsed time and effective tokens/s. These include client-facing delivery, queuing and filtering. Optional NeutronStar `usage.prompt_tokens_details.evaluated_tokens` and `cache_source` populate `ns_evaluated_tokens` and `ns_cache_source` only when supplied. Known source labels are none, live, ram, disk and mixed. Current NS usage can supply cached token counts without those extensions. Missing values remain null.
 
-## Acceptance and return path
+## Testing
 
-Use a separate checkout environment, temporary SQLite database, fake keys and loopback. Keep the existing service and Pi profiles untouched. The Python SDK is an optional test dependency. Invoke an absolute Pi release executable with its Node runtime on PATH. The test runner constructs a clean temporary HOME and agent directory. No real job, cloud provider or MCP hub is needed.
+The default suite uses temporary databases, synthetic credentials, loopback
+servers and simulated providers. Optional client tests need the Python SDK
+or a Pi executable with Node on PATH. Pi runs with a temporary home and
+agent directory. Set `DYNLLM_TEST_PII_MODEL` only for an offline CPU test
+with local weights and the classifier dependencies installed.
 
 ```bash
 uv run ruff check dynllm tests
@@ -73,15 +80,9 @@ export DYNLLM_TEST_PII_MODEL=/path/to/local/privacy-filter
 uv run --with openai==2.54.0 pytest -q tests/test_gateway_clients.py
 ```
 
-Install the filter dependencies in the dedicated test environment before the opt-in CPU run. Leave the filter variable unset to skip loading weights. Run these tests sequentially. The default suite skips optional SDK, Pi and classifier cases when prerequisites are missing.
-
-| Coverage | Reproducible checks |
-|---|---|
-| Direct HTTP, stock OpenAI Python SDK and unextended Pi | Both simulated paths, second tool turn, streamed usage, store present and omitted, refusal before send |
-| Pi 1.10.0, 1.11.0, 1.12.0 | Separate processes and temporary profiles. Read-only tools, edit fixture and test, real web_search with loopback search backend, isolated stdio MCP, cancellation, resume, real CPU masking of a synthetic tool value |
-| Pi extension and hot reload | Change upstream target, reduce context, add and remove aliases, require confirmation, handle stale catalog and revocation without restarting Pi. Separate open-stream test with key rotation |
-| Legacy and exclusive modes | Local anonymous compatibility, separate admin and service keys, OCR, System One, KServe, audio, images, profile sharing and durable local IDs. See test_gateway_http.py and test_gateway_reload.py |
-
-For an isolated transition, save the previous configuration, credential references, persistent database and per-installation Pi files. Start a separate instance with a test ledger and separate worker ports. Compare each authorized service operation and denial. Return to the previous listener and restore the matching models.json, auth.json and settings.json together, with original ownership and permissions. Start a new session. Keep the local-name ledger when switching real configurations.
-
-Production changes require a separate decision. Verify real inference and the actual OpenBot launcher, selector and scheduled-job path with a simulated job before removing any transitional profiles. Inventory graph-agent/Kei, OpenCode, other callers and old gateway traffic before discussing shutdown. This suite does not establish parity for those installations. Shared host RAM coordination is deferred until DynLLM and NeutronStar merge.
+See [HTTP and SSE](../tests/test_gateway_http.py), [client integration](../tests/test_gateway_clients.py),
+[reload and revocation](../tests/test_gateway_reload.py) and [realtime](../tests/test_realtime_omni.py).
+A passing loopback run covers the protocol. Real model inference, scheduled
+jobs and consumer readiness for a gateway cutover need deployment checks.
+Keep the local ID ledger across deployments and restore matching Pi settings,
+models and credentials together when rolling back.

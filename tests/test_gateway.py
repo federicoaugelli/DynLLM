@@ -207,6 +207,23 @@ def test_staging_profiles():
         }
         assert view.resolve("mini").target == view.resolve("base").target
         assert view.resolve("pro").filter_required(None)
+        for alias, levels in {
+            "flash": ("high", "max"),
+            "pro": ("low", "high", "max"),
+            "max": ("none", "low", "high", "xhigh"),
+        }.items():
+            metadata = view.resolve(alias).metadata()
+            assert metadata["capabilities"]["reasoning_history"]
+            if client == "automation":
+                assert "reasoning_effort" not in metadata["controls"]
+                continue
+            assert metadata["capabilities"]["reasoning_efforts"] == levels
+            assert metadata["controls"]["reasoning_effort"]["values"] == levels
+            for level in levels:
+                _, wire = prepare_chat(
+                    view, payload(model=alias, reasoning_effort=level)
+                )
+                assert wire["reasoning_effort"] == level
         assert ("thinking_budget" in view.resolve("core").metadata()["controls"]) == (
             client != "automation"
         )

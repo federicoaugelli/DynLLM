@@ -2,18 +2,20 @@
 
 Use [dynllm.ts](dynllm.ts) with a gateway that exposes the v2 catalog fields. The provider ID is always `dynllm`. The extension uses Pi's built-in OpenAI Chat Completions transport. Standard HTTP and SDK users need no extension.
 
-## Isolated trial
+## Setup
 
 Set `DYNLLM_URL` to a trusted HTTPS base URL ending in /v1. HTTP is accepted only on loopback. Supply `DYNLLM_CLIENT_KEY` through the process environment from that installation's chat credential, or place both in `<agent-dir>/dynllm.env` (`0600`) as a per-installation fallback (process environment variables take precedence). Never use a provider, service or admin key here. Start with a new agent directory containing no competing dynllm provider.
 
 ```bash
 export DYNLLM_URL=http://127.0.0.1:8100/v1
-trial=$(mktemp -d)
-pi --agent-dir "$trial" --no-extensions --no-mcp --tools read \
+pi --agent-dir "$(mktemp -d)" --no-extensions --no-mcp --tools read \
   -e "$PWD/pi/dynllm.ts" --list-models dynllm
 ```
 
-This only lists models. To test chat later, select an authorized model explicitly. Restrict tool access and OS permissions independently. A read-only tool list by itself cannot enforce filesystem or network isolation. Use a disposable workspace for changes and test each permitted MCP server individually.
+The example uses a temporary agent directory and reads both variables
+from the environment. For regular use, install the extension in your Pi
+agent directory and configure a dedicated chat key there. Register the
+`dynllm` provider only once.
 
 ## Runtime behavior
 
@@ -24,9 +26,11 @@ This only lists models. To test chat later, select an authorized model explicitl
 - `/privacy on`, `/privacy off` and `/privacy default` affect the current session. The status shows the effective setting. A required policy always wins. The server performs detection and restoration.
 - `/dynllm-budget N` sets a thinking token budget within the advertised interval. `/dynllm-budget default` clears it. Model changes reset the override. `/dynllm-metrics` reads timings and token usage for the last completed request when Pi provided its request ID.
 
-## Transition
+## Settings and saved sessions
 
-Use the [settings fragment](../examples/pi-settings.json) only with the [short aliases](../examples/gateway-stage.yaml). It preserves the observed CT110 compaction overrides for Nano, Mini and Base. Merge settings in a test copy. Keep existing static profiles available until every operation in use has passed. Avoid enabling competing static and dynamic definitions in the same profile.
+The [settings fragment](../examples/pi-settings.json) selects `dynllm/pro`
+and sets compaction budgets for the short model IDs in the
+[example catalog](../examples/gateway-stage.yaml). Match them to your grants.
 
 | Old Pi ID | New ID |
 |---|---|
@@ -39,5 +43,3 @@ Use the [settings fragment](../examples/pi-settings.json) only with the [short a
 | dynllm/qwen4-max | dynllm/max |
 
 When resuming a historical session, check the selected model and its location. Use `/dynllm-migrate` with the previous provider/model ID or let the command inspect the latest assistant turn. It also recognizes the matching litellm IDs. Confirm the destination before continuing. Unknown models require manual selection. No command rewrites historical messages.
-
-Tested with the three Pi release binaries and temporary profiles. The actual desktop, CT110 service profile and OpenBot launcher have separate deployment and rollback checks in the [acceptance matrix](../docs/gateway-v2.md).

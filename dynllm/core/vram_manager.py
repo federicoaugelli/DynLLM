@@ -208,7 +208,7 @@ class VRAMManager:
         backend.preflight(model)
         self._admitting = model.name
         try:
-            await self._evict_for(self._total_vram_mb(model), requester=model)
+            await self._evict_for(model.total_vram_mb, requester=model)
             return await self._load(model, backend)
         except BaseException:
             # A guest that never came up must not keep borrowed VRAM.
@@ -329,12 +329,8 @@ class VRAMManager:
                 if self.active_count(name):
                     continue
                 guest = await self._state.get(name)
-                if guest is None or guest.last_used_at is None:
-                    continue
-                last_use = guest.last_used_at
-                if last_use.tzinfo is None:
-                    last_use = last_use.replace(tzinfo=timezone.utc)
-                if (now - last_use).total_seconds() >= self._hold_seconds(name):
+                idle = guest.idle_seconds(now) if guest is not None else None
+                if idle is not None and idle >= self._hold_seconds(name):
                     logger.info("VRAM lease hold expired for '%s'", name)
                     await self._unload_by_name(name)
 
@@ -375,7 +371,7 @@ class VRAMManager:
                 if not self._pid_exists(row.pid):
                     await self._state.set_unloaded(row.name)
                     continue
-                model = self._config_of(row.name)
+                model = self._settings.model_by_name(row.name)
                 if (
                     model
                     and model.backend.value == row.backend
@@ -495,23 +491,16 @@ class VRAMManager:
     # Internals (must be called with self._lock held)
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _total_vram_mb(model: ModelConfig) -> int:
-        return model.vram_mb + (model.draft_model_vram_mb or 0)
-
-    def _config_of(self, name: str) -> Optional[ModelConfig]:
-        return self._settings.model_by_name(name)
-
     def _lane_of(self, name: str) -> Lane:
-        cfg = self._config_of(name)
+        cfg = self._settings.model_by_name(name)
         return cfg.lane if cfg is not None else Lane.guest
 
     def _is_lender(self, name: str) -> bool:
-        cfg = self._config_of(name)
+        cfg = self._settings.model_by_name(name)
         return cfg is not None and cfg.lane == Lane.big and cfg.lease is not None
 
     def _hold_seconds(self, guest_name: str) -> float:
-        cfg = self._config_of(guest_name)
+        cfg = self._settings.model_by_name(guest_name)
         if cfg is not None and cfg.lease_hold is not None:
             return cfg.lease_hold
         return self._settings.lease_hold_seconds
@@ -579,17 +568,17 @@ class VRAMManager:
         a loan is never evicted for a guest: the guest borrows from it
         instead. Models with in-flight requests are never evicted.
         """
-        if required_mb > self._settings.total_vram_mb:
-            raise RuntimeError(
-                await self._no_room_message(
-                    required_mb, self._free_vram(await self._resident()), requester
-                )
-            )
-
-        borrowed = False
+        can_borrow = self._may_borrow(requester)
+        attempted_loan = False
         while True:
+            # One snapshot per decision under the lifecycle lock. Refresh it
+            # after each loan attempt (including rollback) or eviction.
             resident = await self._resident()
             free = self._free_vram(resident)
+            if required_mb > self._settings.total_vram_mb:
+                raise RuntimeError(
+                    self._no_room_message(required_mb, free, requester, resident)
+                )
             available_after_refill = free
             loan = self._loan
             if loan is not None and required_mb:
@@ -598,7 +587,7 @@ class VRAMManager:
                 available_after_refill = self._settings.total_vram_mb - sum(
                     m.vram_mb for m in resident if m.name not in loan.borrowers
                 )
-                if not self._may_borrow(requester):
+                if not can_borrow:
                     free = min(free, max(0, available_after_refill))
             vram_short = free < required_mb
             ram_short = requester is not None and not self._host_ram_ok(requester)
@@ -620,23 +609,20 @@ class VRAMManager:
                     await self._release_loan("admission no longer needs the loan")
                 return
 
-            # 1. Borrowing keeps warm guests; the lender only slows a little.
+            # A loan helps only with GPU pressure. Try it once before eviction.
+            lender = (
+                self._find_lender(resident) if can_borrow and not ram_short else None
+            )
             if (
-                vram_short
-                and not ram_short
-                and not borrowed
-                and self._may_borrow(requester)
+                lender is not None
+                and not attempted_loan
+                and self._loan_can_cover(lender[0], required_mb, free)
             ):
-                lender = await self._find_lender()
-                if lender is not None and self._loan_can_cover(
-                    lender[0], required_mb, free
-                ):
-                    borrowed = True
-                    if await self._borrow(requester, required_mb, free):
-                        continue
+                attempted_loan = True
+                await self._borrow(lender, requester, required_mb, free)
+                continue
 
-            # 2. Idle guests go first (LIFO), then big models that cannot lend.
-            victim = await self._pick_victim(requester, ram_pressure=ram_short)
+            victim = self._pick_victim(resident, requester, ram_pressure=ram_short)
             if victim is not None:
                 logger.info(
                     "VRAM pressure: evicting model '%s' (%d MB) to free space for "
@@ -648,15 +634,14 @@ class VRAMManager:
                 )
                 await self._unload_by_name(victim.name)
                 # The situation changed: a loan that was out of reach may fit.
-                borrowed = False
+                attempted_loan = False
                 continue
 
-            # 3. Nothing left to evict.
             if ram_short:
                 # Fail before borrowing VRAM the guest could not use anyway.
                 raise RuntimeError(self._no_host_ram_message(requester, free))
-            message = await self._no_room_message(required_mb, free, requester)
-            if self._may_borrow(requester) and await self._find_lender() is not None:
+            message = self._no_room_message(required_mb, free, requester, resident)
+            if lender is not None:
                 # The lender is there but has nothing more to give: retrying
                 # later (or a smaller guest) is the only way.
                 raise LeaseBusyError(message, retry_after=30.0)
@@ -666,7 +651,7 @@ class VRAMManager:
         return (
             requester is not None
             and requester.lane == Lane.guest
-            and self._total_vram_mb(requester) > 0
+            and requester.total_vram_mb > 0
         )
 
     def _loan_can_cover(self, lender: str, required_mb: int, free: int) -> bool:
@@ -682,8 +667,12 @@ class VRAMManager:
         loaned = self._loan.loaned_mib if self._loan is not None else 0
         return required_mb - free <= (full_mib - floor_mib) - loaned
 
-    async def _pick_victim(
-        self, requester: Optional[ModelConfig], *, ram_pressure: bool
+    def _pick_victim(
+        self,
+        resident: list[ModelState],
+        requester: Optional[ModelConfig],
+        *,
+        ram_pressure: bool,
     ) -> Optional[ModelState]:
         """Most recently loaded idle model that may give way to *requester*.
 
@@ -691,8 +680,9 @@ class VRAMManager:
         Only another big model can displace a lender.
         """
         from_big = requester is not None and requester.lane == Lane.big
-        candidates: list[tuple[int, int, ModelState]] = []
-        for m in await self._resident():
+        victim = None
+        best = None
+        for m in resident:
             if requester is not None and m.name == requester.name:
                 continue
             if self._busy(m.name) or (
@@ -710,14 +700,11 @@ class VRAMManager:
                 continue  # Only another big model can displace a lender.
             if m.vram_mb <= 0 and not ram_pressure:
                 continue  # cannot free GPU memory
-            # Under RAM pressure every guest is a candidate, whatever its
-            # VRAM: the most recent one goes first.
-            group = 0 if lane == Lane.guest else 2
-            candidates.append((group, -m.load_order, m))
-        if not candidates:
-            return None
-        candidates.sort(key=lambda item: (item[0], item[1]))
-        return candidates[0][2]
+            # Guest before big, then last loaded first. Keep stable ties.
+            priority = (lane == Lane.guest, m.load_order)
+            if best is None or priority > best:
+                victim, best = m, priority
+        return victim
 
     def _no_host_ram_message(self, requester: ModelConfig, free: int) -> str:
         available = read_mem_available_mb()
@@ -728,10 +715,14 @@ class VRAMManager:
             f"guest could be evicted ({free} MB of VRAM free)."
         )
 
-    async def _no_room_message(
-        self, required_mb: int, free: int, requester: Optional[ModelConfig]
+    def _no_room_message(
+        self,
+        required_mb: int,
+        free: int,
+        requester: Optional[ModelConfig],
+        resident: list[ModelState],
     ) -> str:
-        loaded = await self._state.get_loaded()
+        loaded = [m for m in resident if m.status == ModelStatus.loaded]
         busy = [m.name for m in loaded if self.active_count(m.name) > 0]
         zero_vram = [
             m.name for m in loaded if m.vram_mb == 0 and self.active_count(m.name) == 0
@@ -772,11 +763,17 @@ class VRAMManager:
 
     # -- loan protocol ---------------------------------------------------
 
-    async def _find_lender(self) -> Optional[tuple[str, int, Backend]]:
+    def _find_lender(
+        self, resident: list[ModelState]
+    ) -> Optional[tuple[str, int, Backend]]:
         """The loaded model that can lend VRAM now: ``(name, port, backend)``."""
         chosen: Optional[ModelState] = None
-        for m in await self._state.get_loaded():
-            if not self._is_lender(m.name) or m.port is None:
+        for m in resident:
+            if (
+                m.status != ModelStatus.loaded
+                or m.port is None
+                or not self._is_lender(m.name)
+            ):
                 continue
             if self._loan is not None and self._loan.lender == m.name:
                 chosen = m
@@ -813,12 +810,13 @@ class VRAMManager:
         return True
 
     async def _borrow(
-        self, requester: ModelConfig, required_mb: int, free: int
-    ) -> bool:
-        """Take VRAM from the lender for *requester*; ``False`` if none exists."""
-        lender = await self._find_lender()
-        if lender is None:
-            return False
+        self,
+        lender: tuple[str, int, Backend],
+        requester: ModelConfig,
+        required_mb: int,
+        free: int,
+    ) -> None:
+        """Reserve the shortfall or restore the pool if it cannot be covered."""
         lender_name, port, backend = lender
 
         if self.active_count(lender_name) > 0:
@@ -888,7 +886,7 @@ class VRAMManager:
                 requester.name,
                 required_mb,
             )
-            return False
+            return
 
         if previous is None:
             self._loan = Loan(
@@ -912,7 +910,6 @@ class VRAMManager:
             required_mb,
             free,
         )
-        return True
 
     async def _restore_reserve(
         self, backend: Backend, port: int, lender: str, previous: Loan
@@ -1096,7 +1093,7 @@ class VRAMManager:
             port = await self._ports.allocate(reserved)
         load_order = await self._state.next_load_order()
         await self._state.set_loading(
-            model.name, model.backend.value, self._total_vram_mb(model)
+            model.name, model.backend.value, model.total_vram_mb
         )
         self._instances[model.name] = backend
         try:
@@ -1126,7 +1123,7 @@ class VRAMManager:
             model.name,
             port,
             backend.pid,
-            self._total_vram_mb(model),
+            model.total_vram_mb,
             f" + {model.draft_model_vram_mb} MB draft"
             if model.draft_model_vram_mb
             else "",

@@ -32,6 +32,7 @@ from dynllm.api.gateway_runtime import (
     reserve_local_names,
 )
 from dynllm.api.metrics import ChatMetricsMiddleware, MetricsStore
+from dynllm.api.realtime import handle_realtime_websocket
 from dynllm.api.routes import admin_router, legacy_chat_router, router
 from dynllm.core.config import load_config
 from dynllm.core.gateway import GatewayError
@@ -101,7 +102,10 @@ def create_app(
 
     local = not auth or bool(settings.models)
     if local:
-        logger.info("Execution backends available: %s", detect_execution_backends())
+        # A startup probe imports PyTorch into the long-lived proxy. Explicit
+        # GPU filters initialize their own runtime only while loaded.
+        if any(m.target_device == "AUTO" for m in settings.privacy_filters):
+            logger.info("Execution backends available: %s", detect_execution_backends())
         check_backends(settings)
 
     state_manager = StateManager(settings.db_path if local else ":memory:")
@@ -240,6 +244,7 @@ def create_app(
         app.include_router(router)
         app.include_router(admin_router)
 
+    app.add_api_websocket_route("/v1/realtime", handle_realtime_websocket)
     app.state.settings = settings
     app.state.vram_manager = vram_manager
     app.state.state_manager = state_manager

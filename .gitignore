@@ -1,7 +1,15 @@
-# Byte-compiled / optimized / DLL files
+# Local configuration, credentials and runtime state
 AGENTS.md
 TODO.md
-dynllm_state.db
+/config.yaml
+/gateway.yaml
+*.env
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+
+# Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
 *$py.class

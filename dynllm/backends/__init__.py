@@ -6,7 +6,7 @@ from collections.abc import Callable
 
 from dynllm.backends.base import Backend, InProcessBackend, SubprocessBackend
 from dynllm.backends.llamacpp import LlamaCppBackend
-from dynllm.backends.neutronstar import NeutronStarBackend
+from dynllm.backends.neutronstar import NeutronStarBackend, NsOmniBackend
 from dynllm.backends.openvino import OpenVINOBackend
 from dynllm.backends.privacy_filter import PrivacyFilterBackend
 from dynllm.backends.strata import StrataBackend
@@ -16,6 +16,7 @@ _FACTORIES: dict[BackendType, Callable[[Settings], Backend]] = {
     BackendType.llamacpp: lambda s: LlamaCppBackend(s.backend.llamacpp_binary),
     BackendType.openvino: lambda s: OpenVINOBackend(s.backend.ovms_binary),
     BackendType.neutronstar: lambda s: NeutronStarBackend(s.backend.neutronstar_binary),
+    BackendType.ns_omni: lambda s: NsOmniBackend(s.backend.ns_omni_binary),
     BackendType.strata: lambda s: StrataBackend(s.backend.strata_binary),
     BackendType.privacy_filter: lambda _s: PrivacyFilterBackend(),
 }
@@ -41,7 +42,7 @@ class BackendRegistry:
         if factory is None:
             raise RuntimeError(f"Unknown backend '{backend_type.value}'.")
         backend = factory(self._settings)
-        if isinstance(backend, SubprocessBackend):
+        if isinstance(backend, (SubprocessBackend, PrivacyFilterBackend)):
             backend.excluded_env = self.excluded_env
         return backend
 
@@ -52,6 +53,7 @@ __all__ = [
     "InProcessBackend",
     "LlamaCppBackend",
     "NeutronStarBackend",
+    "NsOmniBackend",
     "OpenVINOBackend",
     "PrivacyFilterBackend",
     "StrataBackend",

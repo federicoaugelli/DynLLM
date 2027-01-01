@@ -767,6 +767,26 @@ def test_scheduler_checks_lease_holds_more_often_when_a_lender_exists() -> None:
 
 
 @pytest.mark.asyncio
+async def test_guest_idle_timeout_without_a_loan() -> None:
+    cpu = _guest("cpu", vram_mb=0, target_device="CPU", unload_time=30)
+    gpu = _guest("gpu", target_device="GPU", unload_time=30, lease_hold=15)
+    settings = _settings([cpu, gpu])
+    state = FakeState()
+    manager = LeaseManager(settings, state)
+    scheduler = IdleScheduler(manager, state, 600, settings)
+    await manager.ensure_loaded(cpu)
+    await manager.ensure_loaded(gpu)
+    state.age("cpu", 31)
+    state.age("gpu", 20)
+    await scheduler._check_idle()
+    assert state.loaded() == {"gpu"}
+
+    state.age("gpu", 31)
+    await scheduler._check_idle()
+    assert not state.loaded()
+
+
+@pytest.mark.asyncio
 async def test_scheduler_keeps_a_lending_model_alive_past_its_idle_timeout() -> None:
     lender, ocr = _lender(), _guest()
     settings = _settings([lender, ocr], lease_hold_seconds=600)

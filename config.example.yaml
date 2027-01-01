@@ -42,7 +42,7 @@ idle_timeout_seconds: 300
 #                       model has priority).
 # host_ram_reserve_mb – free host RAM (MemAvailable) that must remain
 #                       after a guest declaring `ram_mb` is admitted.
-lease_hold_seconds: 60
+lease_hold_seconds: 30
 lease_wait_seconds: 60
 host_ram_reserve_mb: 2048
 
@@ -53,8 +53,9 @@ host_ram_reserve_mb: 2048
 enabled_backends:
   - llamacpp           # serves GGUF models via llama-server
   - openvino           # serves OpenVINO IR models via OVMS (LLM, ASR, TTS, image gen, CV)
-  # - privacy_filter  # in-process PII masking via openai/privacy-filter (HF)
+  # - privacy_filter  # local PII masking via openai/privacy-filter (HF)
   # - neutronstar     # serves merged MoE GGUFs via NeutronStar ns-server (Intel Arc)
+  # - ns_omni         # chat and realtime via ns-omni (docs/realtime-omni.md)
   # - strata          # SYCL engine for Intel Arc (q4_lite), via /opt/strata/run-server.sh
 
 # Backend binary configuration
@@ -62,6 +63,7 @@ backend:
   llamacpp_binary: "llama-server"   # or /full/path/to/llama-server
   ovms_binary: "ovms"               # or /full/path/to/ovms
   # neutronstar_binary: "ns-server"  # or /full/path/to/ns-server
+  # ns_omni_binary: "ns-omni"
   # strata_binary: "/opt/strata/run-server.sh"  # wrapper: setvars + vendored L0 loader
   # Port range allocated to backend subprocesses (one port per loaded model)
   port_range_start: 9100
@@ -124,10 +126,9 @@ log_level: "info"   # debug | info | warning | error
 #     max_output_tokens: 16384
 #     output_token_field: max_tokens
 #     store_false: forward   # omit only on verified stateless targets
-#     allow: [chat, streaming, tools, usage]
+#     allow: [chat, streaming, tools, usage, reasoning]
+#     reasoning_efforts: [low, high, max]  # GLM-5.4
 #     # Add reasoning_history to target and client to replay assistant reasoning.
-#     # Add reasoning separately for verified levels, for example
-#     # reasoning_efforts: [low, high]
 #     privacy: auto       # default, mask cloud requests when a filter is configured
 # aliases:
 #   small: {target: llama3-8b-q4, max_output_tokens: 1024}
@@ -135,12 +136,12 @@ log_level: "info"   # debug | info | warning | error
 #   interactive:
 #     credential_env: DYNLLM_CLIENT_KEY
 #     aliases: [pro, small]
-#     allow: [chat, streaming, tools, usage]
+#     allow: [chat, streaming, tools, usage, reasoning]
 #
 # POST /admin/gateway/check and /admin/gateway/reload require an admin key.
 # The single-process Unix gateway CLI also accepts SIGHUP for local reloads.
 # admin_credential_env: DYNLLM_ADMIN_KEY
-# local_credential_env: DYNLLM_LOCAL_KEY
+# local_credential_env: DYNLLM_SERVICE_KEY
 # A local OpenVINO LLM can grant the service key additional operations.
 # Put service_operations: [responses, kserve] on the physical model.
 # For OCR put interactive: false and allow: [chat, images] under chat
@@ -161,111 +162,14 @@ log_level: "info"   # debug | info | warning | error
 # ------------------------------------
 # Model declarations
 # ------------------------------------
-# Each model has:
-#   name         – unique physical ID, public by default
-#   alias        – optional public ID that replaces name in discovery and requests
-#   path         – file (.gguf) or directory (OpenVINO IR) on disk
-#   backend      – "llamacpp", "openvino", "privacy_filter", "neutronstar", or "strata"
-#   model_type   – "llm", "decision", "transcription", "speech",
-#                  "embedding", "rerank", "classification",
-#                  "detection", "segmentation", "ocr",
-#                  "image_generation"
-#                  ("speech" is served by OpenVINO only)
-#   vram_mb      – estimated VRAM when loaded (used for eviction decisions)
-#   target_device – OpenVINO target device (CPU/GPU/NPU); defaults to CPU
+# See README.md under Configuration for the field reference.
+# Keep the physical name for preloading and administration. An optional
+# alias replaces it in public requests. Remove unused examples below.
 #
-# llama.cpp extra fields:
-#   n_gpu_layers  – layers to offload to GPU (-1 = all)
-#   context_size  – context window size
-#   mmproj        – path to a multimodal projector GGUF (--mmproj); needed by
-#                   vision/audio decision models such as Clef
-#   extra_args    – extra raw llama-server arguments (list), e.g.
-#                   ["--batch-size", "2048"]
-#                   (also supported for backend: neutronstar)
-#
-# NeutronStar extra fields:
-#   ns_max_seq    – KV capacity passed to ns-server --max-seq
-#                   (server default: 16384)
-#   ns_env        – NS3_* tuning variables exported to the ns-server
-#                   subprocess (NS3_SPEC is rejected: the server aborts)
-#   extra_args    – extra raw ns-server arguments (list); ns-server exits on
-#                   unknown flags, so keep this minimal
-#
-# Strata extra fields:
-#   strata_config – engine JSON (exe, args, env, sampling) for server_intel.py
-#                   --config; the model's pack/ must sit under 'path'
-#   strata_env    – extra environment variables for the server subprocess
-#
-# OpenVINO extra fields:
-#   ovms_shape    – optional shape hint (e.g. "auto")
-#   ovms_binary   – per-model OVMS executable override (e.g. a newer
-#                   release for one model); defaults to backend.ovms_binary
-#   ovms_env      – extra environment variables for the OVMS subprocess
-#                   (e.g. {ATTENTION_BACKEND: "SDPA"})
-#   extra_args    – extra raw OVMS arguments (list), e.g.
-#                   ["--allowed_media_domains", "github.com"]
-#
-# OpenVINO LLM extra fields (tool calling / reasoning):
-#   tool_parser                   – parser for tool call extraction
-#                                   (llama3, hermes3, phi4, mistral,
-#                                    gptoss, qwen3coder, devstral, lfm2)
-#   reasoning_parser              – parser for reasoning content extraction
-#                                   (qwen3, gptoss)
-#   enable_tool_guided_generation – guide the model to follow tool schema (true/false)
-#
-# OpenVINO LLM speculative decoding:
-#   draft_model      – path to a smaller OpenVINO IR draft model directory.
-#                      The draft model predicts tokens that the main model
-#                      validates, speeding up inference at low concurrency.
-#                      Must use the same tokenizer as the main model.
-#   draft_model_vram_mb – extra VRAM consumed by the draft model (MB).
-#                      Added to vram_mb for eviction decisions.
-#
-# OpenVINO LLM KV cache optimization:
-#   kv_cache_precision  – set to "u8" for 8-bit KV cache (halves memory)
-#   cache_size          – fixed KV cache size in GB (default: dynamic)
-#   enable_prefix_caching – cache repeated prompt prefixes (default: true)
-#
-# OpenVINO LLM scheduling / batching:
-#   max_num_seqs         – max sequences processed together (default: 256)
-#   max_num_batched_tokens – max tokens in a single scheduler step
-#   dynamic_split_fuse   – split prefill/decode across batches (default: true)
-#
-# OpenVINO LLM multi-device:
-#   model_distribution_policy – "TENSOR_PARALLEL" or "PIPELINE_PARALLEL"
-#                               for multi-socket/multi-GPU setups
-#
-# Per-model idle timeout (optional):
-#   unload_time   – seconds of inactivity before auto-unload.
-#                   Overrides the global idle_timeout_seconds for this model.
-#                   Use -1 or "inf" to never auto-unload (model stays until
-#                   VRAM pressure or manual unload).
-#
-# VRAM lane and loans (optional):
-#   lane          – "big" | "guest" | "cpu" (default: guest).
-#                   big   – a model that takes most of the GPU; it is evicted
-#                           only after every idle guest, and never for a guest
-#                           when it can lend VRAM (see `lease`).
-#                   guest – a smaller model that may borrow VRAM from a lender
-#                           or be evicted to make room for one.
-#                   cpu   – never evicted, never borrows; requires vram_mb: 0.
-#   lease         – "neutronstar": a lane: big model able to lend VRAM through
-#                   its engine's /v1/vram endpoint (NeutronStar ns-server with
-#                   a loanable expert store). While guests need the memory the
-#                   model keeps running on a smaller expert cache; the VRAM is
-#                   returned before the model's next request. `vram_mb` must
-#                   be its FULL footprint (nothing else fits beside it).
-#   lease_hold    – guest only: per-model override of lease_hold_seconds.
-#   lease_release – lender only: "request" (default: VRAM back before each
-#                   big-model request) or "idle" (the big model keeps serving
-#                   at the reduced pool and only takes the VRAM back once the
-#                   guests have been idle for lease_hold).
-#   ram_mb        – host RAM the model needs when loaded (OVMS servers need
-#                   2–3 GB). A guest is admitted only if MemAvailable stays
-#                   above host_ram_reserve_mb after loading it; idle guests
-#                   are evicted to make host RAM room.
-#   cpu_cores     – cpu lane only: list of CPU core IDs the backend process
-#                   is pinned to (e.g. [0, 1]).
+# For short-lived guests set unload_time even when vram_mb is zero.
+# lease_hold applies only while a guest uses borrowed VRAM.
+# Set ram_mb to include peak host allocations during loading.
+# See docs/realtime-omni.md for a complete ns_omni example.
 
 models:
   # --- llama.cpp (GGUF) example ---
@@ -299,6 +203,7 @@ models:
     backend: llamacpp
     model_type: decision
     vram_mb: 16000
+    unload_time: 30
     n_gpu_layers: -1
     context_size: 16384
     # mmproj: "/mnt/models/gguf/Clef-mmproj-f16.gguf"
@@ -357,6 +262,7 @@ models:
     model_type: transcription
     target_device: CPU
     vram_mb: 0
+    unload_time: 30
 
   # --- TTS: Kokoro via OVMS (text2speech task) ---
   # Requires an OVMS build with Kokoro support (2026.3+ / weekly) and the
@@ -372,19 +278,23 @@ models:
     model_type: speech
     target_device: CPU
     vram_mb: 0
+    unload_time: 30
     # extra_args: ["--model_type", "kokoro"]
 
-  # --- Privacy filter (in-process, Hugging Face token-classification) ---
-  # Used by litellm's Generic Guardrail API for PII masking in prompts.
+  # --- Privacy filter (local, Hugging Face token-classification) ---
+  # Used by gateway chat and the LiteLLM Generic Guardrail API.
   # The model path can be a local copy or a Hugging Face model ID.
-  # Requires `privacy_filter` in enabled_backends and the 'transformers'
-  # + 'torch' packages installed.
+  # Requires `privacy_filter` in enabled_backends, transformers, accelerate
+  # and a PyTorch build for the selected GPU. Size VRAM for your input length.
   - name: "privacy-filter"
     path: "/mnt/models/privacy-filter"   # local copy of openai/privacy-filter
     backend: privacy_filter
     model_type: classification
-    vram_mb: 1024
-    unload_time: -1        # keep loaded (model is small and cheap)
+    lane: guest
+    target_device: XPU     # Intel GPU
+    vram_mb: 6144         # include peak allocations during loading
+    lease_hold: 15         # return borrowed VRAM after 15 idle seconds
+    unload_time: 30        # also unload when no VRAM loan was needed
 
   # --- Embedding model (llama.cpp example) ---
   - name: "bge-m3-gguf"
@@ -392,6 +302,7 @@ models:
     backend: llamacpp
     model_type: embedding
     vram_mb: 1500
+    unload_time: 30
     n_gpu_layers: -1
     context_size: 8192
 
@@ -401,6 +312,7 @@ models:
     backend: llamacpp
     model_type: rerank
     vram_mb: 2000
+    unload_time: 30
     n_gpu_layers: -1
     context_size: 4096
 
@@ -412,6 +324,7 @@ models:
     model_type: detection
     target_device: GPU
     vram_mb: 500
+    unload_time: 30
 
   # --- CV model: segmentation (OpenVINO example) ---
   # Accessible via KServe API: POST /v2/models/mask-rcnn/infer
@@ -421,6 +334,7 @@ models:
     model_type: segmentation
     target_device: GPU
     vram_mb: 800
+    unload_time: 30
 
   # --- CV model: image classification (OpenVINO example) ---
   # Accessible via KServe API: POST /v2/models/resnet50/infer
@@ -430,6 +344,7 @@ models:
     model_type: classification
     target_device: GPU
     vram_mb: 400
+    unload_time: 30
 
   # --- OCR model (OpenVINO example) ---
   # Accessible via KServe API: POST /v2/models/paddle-ocr/infer
@@ -438,7 +353,8 @@ models:
     backend: openvino
     model_type: ocr
     target_device: CPU
-    vram_mb: 600
+    vram_mb: 0
+    unload_time: 30
 
   # --- Image generation model (OpenVINO example) ---
   # Accessible via OpenAI /v1/images/generations
@@ -450,6 +366,7 @@ models:
     model_type: image_generation
     target_device: GPU
     vram_mb: 4096
+    unload_time: 30
 
   # --- OpenVINO LLM with speculative decoding and KV cache optimization ---
   # Uses a small draft model to speed up token generation.
@@ -488,7 +405,8 @@ models:
     backend: openvino
     model_type: embedding
     target_device: CPU
-    vram_mb: 1000
+    vram_mb: 0
+    unload_time: 30
 
   # --- NeutronStar LLM (merged MoE GGUF, Intel Arc) ---
   # Accessible via OpenAI /v1/chat/completions only (streaming + JSON).

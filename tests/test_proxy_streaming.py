@@ -110,7 +110,9 @@ async def test_streaming_success_pipes_backend_chunks(monkeypatch) -> None:
 @pytest.mark.parametrize(
     "failure", [None, "http.response.start", "http.response.body", "http.disconnect"]
 )
-async def test_stream_holds_model_until_done_or_disconnected(monkeypatch, failure):
+async def test_stream_holds_model_until_done_or_disconnected(
+    monkeypatch, failure, local_request
+):
     from starlette.requests import ClientDisconnect
 
     from dynllm.api import routes
@@ -140,10 +142,8 @@ async def test_stream_holds_model_until_done_or_disconnected(monkeypatch, failur
         proxy.httpx, "AsyncClient", lambda *a, **kw: _FakeClient(events, response)
     )
     result = await routes._proxy_model_request(
-        _request(),
+        local_request(manager, state),
         model_cfg=model,
-        state=state,
-        vram=manager,
         path="v1/chat/completions",
         stream=True,
         body=b"{}",

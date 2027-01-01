@@ -10,11 +10,19 @@ from __future__ import annotations
 import math
 import os
 from enum import Enum
+from functools import cached_property
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from dynllm.core.gateway_config import (
     AliasConfig,
@@ -33,7 +41,16 @@ class BackendType(str, Enum):
     openvino = "openvino"
     privacy_filter = "privacy_filter"
     neutronstar = "neutronstar"
+    ns_omni = "ns_omni"
     strata = "strata"
+
+
+NEUTRONSTAR_BACKENDS = frozenset({BackendType.neutronstar, BackendType.ns_omni})
+
+_LLM_SERVICES = {
+    BackendType.openvino: {"responses", "completions", "embeddings", "kserve"},
+    BackendType.llamacpp: {"completions", "embeddings", "rerank"},
+}
 
 
 class ModelType(str, Enum):
@@ -72,6 +89,7 @@ _SUPPORTED_MODEL_TYPES: dict[BackendType, tuple[ModelType, ...]] = {
     ),
     BackendType.privacy_filter: (ModelType.classification,),
     BackendType.neutronstar: (ModelType.llm,),
+    BackendType.ns_omni: (ModelType.llm,),
     BackendType.strata: (ModelType.llm,),
 }
 
@@ -166,7 +184,10 @@ class ModelConfig(BaseModel):
     """Estimated VRAM this model consumes when loaded, in megabytes."""
 
     target_device: str = "CPU"
-    """OpenVINO execution device (CPU/GPU/NPU)."""
+    """OpenVINO device or PyTorch placement for the privacy filter."""
+
+    privacy_env: dict[str, str] = Field(default_factory=dict)
+    """Environment overrides confined to the privacy filter GPU worker."""
 
     # --- llama.cpp specific ---
     n_gpu_layers: int = -1
@@ -175,7 +196,7 @@ class ModelConfig(BaseModel):
     context_size: int = 4096
     """Context window size. llama.cpp only."""
 
-    mmproj: Optional[Path] = None
+    mmproj: Path | None = None
     """
     Path to a multimodal projector GGUF. llama.cpp only.
 
@@ -191,10 +212,10 @@ class ModelConfig(BaseModel):
     """
 
     # --- OVMS specific ---
-    ovms_shape: Optional[str] = None
+    ovms_shape: str | None = None
     """Optional shape hint for OVMS (e.g. 'auto'). OpenVINO only."""
 
-    ovms_binary: Optional[str] = None
+    ovms_binary: str | None = None
     """
     Per-model OVMS executable override. OpenVINO only.
 
@@ -210,14 +231,14 @@ class ModelConfig(BaseModel):
     """
 
     # --- NeutronStar specific ---
-    ns_max_seq: Optional[int] = Field(default=None, gt=0)
+    ns_max_seq: int | None = Field(default=None, gt=0)
     """KV capacity passed to ns-server as ``--max-seq`` (server default: 16384)."""
 
     ns_env: dict[str, str] = Field(default_factory=dict)
     """``NS3_*`` tuning variables exported to the ns-server subprocess."""
 
     # --- Strata (SYCL) specific ---
-    strata_config: Optional[Path] = None
+    strata_config: Path | None = None
     """
     Engine config JSON (``exe``, ``args``, ``env``, ``sampling``) for Strata.
 
@@ -229,48 +250,48 @@ class ModelConfig(BaseModel):
     """Extra environment variables for the Strata server subprocess."""
 
     # --- OpenVINO LLM tool calling / reasoning ---
-    tool_parser: Optional[str] = None
+    tool_parser: str | None = None
     """Tool-call parser (llama3, hermes3, phi4, mistral, gptoss, qwen3coder, devstral, lfm2)."""
 
-    reasoning_parser: Optional[str] = None
+    reasoning_parser: str | None = None
     """Reasoning-content parser (qwen3, gptoss)."""
 
-    enable_tool_guided_generation: Optional[bool] = None
+    enable_tool_guided_generation: bool | None = None
     """Guide generation to follow the tool-call schema."""
 
     # --- OpenVINO LLM speculative decoding ---
-    draft_model: Optional[Path] = None
+    draft_model: Path | None = None
     """Path to an OpenVINO IR draft model for speculative decoding."""
 
-    draft_model_vram_mb: Optional[int] = Field(default=None, ge=0)
+    draft_model_vram_mb: int | None = Field(default=None, ge=0)
     """Extra VRAM (MB) used by the draft model; added to ``vram_mb``."""
 
     # --- OpenVINO LLM KV cache optimization ---
-    kv_cache_precision: Optional[str] = None
+    kv_cache_precision: str | None = None
     """KV cache precision; ``"u8"`` halves KV cache memory."""
 
-    cache_size: Optional[int] = Field(default=None, ge=0)
+    cache_size: int | None = Field(default=None, ge=0)
     """Fixed KV cache size in GB (default: dynamic)."""
 
-    enable_prefix_caching: Optional[bool] = None
+    enable_prefix_caching: bool | None = None
     """Cache repeated prompt prefixes (default: enabled in OVMS)."""
 
     # --- OpenVINO LLM scheduling / batching ---
-    max_num_seqs: Optional[int] = Field(default=None, ge=1)
+    max_num_seqs: int | None = Field(default=None, ge=1)
     """Max sequences processed simultaneously (default in OVMS: 256)."""
 
-    max_num_batched_tokens: Optional[int] = Field(default=None, ge=1)
+    max_num_batched_tokens: int | None = Field(default=None, ge=1)
     """Max tokens (prefill + decode) batched in a single scheduler step."""
 
-    dynamic_split_fuse: Optional[bool] = None
+    dynamic_split_fuse: bool | None = None
     """Split prefill/decode across batches (default: enabled in OVMS)."""
 
     # --- OpenVINO multi-device ---
-    model_distribution_policy: Optional[str] = None
+    model_distribution_policy: str | None = None
     """``"TENSOR_PARALLEL"`` or ``"PIPELINE_PARALLEL"`` for multi-device setups."""
 
     # --- Idle unload ---
-    unload_time: Optional[float] = None
+    unload_time: float | None = None
     """
     Per-model idle timeout in seconds before automatic unload.
 
@@ -282,14 +303,14 @@ class ModelConfig(BaseModel):
     lane: Lane = Lane.guest
     """``big``, ``guest`` (default) or ``cpu``."""
 
-    lease: Optional[LeaseBackend] = None
+    lease: LeaseBackend | None = None
     """
     Marks a ``lane: big`` model as able to lend VRAM to guests through its
     backend's lease protocol. ``neutronstar`` uses ``ns-server``'s
     ``/v1/vram``; the model stays loaded while guests borrow its expert pool.
     """
 
-    lease_hold: Optional[float] = Field(default=None, gt=0)
+    lease_hold: float | None = Field(default=None, gt=0)
     """
     Guest only: seconds this model may stay loaded with borrowed VRAM after
     its last request. Overrides the global ``lease_hold_seconds``. After the
@@ -307,7 +328,7 @@ class ModelConfig(BaseModel):
     model and a guest every few seconds.
     """
 
-    ram_mb: Optional[int] = Field(default=None, ge=0)
+    ram_mb: int | None = Field(default=None, ge=0)
     """
     Estimated host RAM (RSS) this model needs once loaded. Guests are
     admitted only while ``MemAvailable − ram_mb`` stays above
@@ -315,7 +336,7 @@ class ModelConfig(BaseModel):
     visible in ``MemAvailable``.
     """
 
-    cpu_cores: Optional[list[int]] = None
+    cpu_cores: list[int] | None = None
     """
     CPU lane only: CPU core IDs the backend subprocess is pinned to
     (``sched_setaffinity``). Keeps an always-on CPU model off the cores used
@@ -328,7 +349,7 @@ class ModelConfig(BaseModel):
 
     @field_validator("unload_time", mode="before")
     @classmethod
-    def parse_unload_time(cls, v: object) -> Optional[float]:
+    def parse_unload_time(cls, v: object) -> float | None:
         if v is None:
             return None
         if isinstance(v, str) and v.lower() in ("inf", "infinity", "never"):
@@ -349,53 +370,35 @@ class ModelConfig(BaseModel):
 
     @field_validator("draft_model", mode="before")
     @classmethod
-    def expand_draft_model_path(cls, v: object) -> Optional[Path]:
+    def expand_draft_model_path(cls, v: object) -> Path | None:
         if v is None:
             return None
         return Path(str(v)).expanduser()
 
-    @field_validator("strata_config", mode="before")
+    @field_validator("strata_config", "mmproj", mode="before")
     @classmethod
-    def expand_strata_config_path(cls, v: object) -> Optional[Path]:
-        if v is None:
-            return None
-        if isinstance(v, str) and not v.strip():
-            return None
-        return Path(str(v)).expanduser()
-
-    @field_validator("strata_env", mode="before")
-    @classmethod
-    def normalize_strata_env(cls, v: object) -> dict[str, str]:
-        if v is None:
-            return {}
-        if not isinstance(v, dict):
-            raise ValueError("strata_env must be a mapping of environment variables")
-        return {str(key): str(value) for key, value in v.items()}
-
-    @field_validator("mmproj", mode="before")
-    @classmethod
-    def expand_mmproj_path(cls, v: object) -> Optional[Path]:
-        if v is None:
-            return None
-        if isinstance(v, str) and not v.strip():
+    def expand_optional_path(cls, v: object) -> Path | None:
+        if v is None or (isinstance(v, str) and not v.strip()):
             return None
         return Path(str(v)).expanduser()
 
     @field_validator("ovms_binary", mode="before")
     @classmethod
-    def normalize_ovms_binary(cls, v: object) -> Optional[str]:
+    def normalize_ovms_binary(cls, v: object) -> str | None:
         if v is None:
             return None
         value = str(v).strip()
         return value or None
 
-    @field_validator("ovms_env", mode="before")
+    @field_validator("ovms_env", "strata_env", mode="before")
     @classmethod
-    def normalize_ovms_env(cls, v: object) -> dict[str, str]:
+    def normalize_worker_env(cls, v: object, info: ValidationInfo) -> dict[str, str]:
         if v is None:
             return {}
         if not isinstance(v, dict):
-            raise ValueError("ovms_env must be a mapping of environment variables")
+            raise ValueError(
+                f"{info.field_name} must be a mapping of environment variables"
+            )
         return {str(key): str(value) for key, value in v.items()}
 
     @field_validator("target_device")
@@ -408,7 +411,7 @@ class ModelConfig(BaseModel):
 
     @field_validator("kv_cache_precision", mode="before")
     @classmethod
-    def validate_kv_cache_precision(cls, v: object) -> Optional[str]:
+    def validate_kv_cache_precision(cls, v: object) -> str | None:
         if v is None:
             return None
         val = str(v)
@@ -418,7 +421,7 @@ class ModelConfig(BaseModel):
 
     @field_validator("model_distribution_policy", mode="before")
     @classmethod
-    def validate_model_distribution_policy(cls, v: object) -> Optional[str]:
+    def validate_model_distribution_policy(cls, v: object) -> str | None:
         if v is None:
             return None
         val = str(v).strip().upper()
@@ -431,26 +434,38 @@ class ModelConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_consistency(self) -> "ModelConfig":
-        if self.service_operations:
-            supported_services = {
-                BackendType.openvino: {
-                    "responses",
-                    "completions",
-                    "embeddings",
-                    "kserve",
-                },
-                BackendType.llamacpp: {"completions", "embeddings", "rerank"},
-            }
-            if (
-                self.model_type != ModelType.llm
-                or self.service_operations - supported_services.get(self.backend, set())
-            ):
-                raise ValueError("Unsupported LLM service operation for this backend")
+        if self.service_operations and (
+            self.model_type != ModelType.llm
+            or self.service_operations - _LLM_SERVICES.get(self.backend, set())
+        ):
+            raise ValueError("Unsupported LLM service operation for this backend")
         supported = _SUPPORTED_MODEL_TYPES[self.backend]
         if self.model_type not in supported:
             allowed = _join([mt.value for mt in supported])
             raise ValueError(f"{self.backend.value} supports model_type={allowed}")
 
+        self._validate_privacy()
+        self._validate_worker_options()
+        self._validate_memory()
+        return self
+
+    def _validate_privacy(self) -> None:
+        if self.backend == BackendType.privacy_filter:
+            if "target_device" not in self.model_fields_set:
+                self.target_device = "AUTO" if self.vram_mb else "CPU"
+            if self.target_device not in {"CPU", "AUTO", "XPU", "CUDA"}:
+                raise ValueError(
+                    "privacy_filter target_device must be CPU, AUTO, XPU or CUDA"
+                )
+            if self.target_device != "CPU" and not self.vram_mb:
+                raise ValueError("privacy_filter needs vram_mb > 0 for GPU placement")
+        if self.privacy_env and (
+            self.backend != BackendType.privacy_filter
+            or self.target_device not in {"XPU", "CUDA"}
+        ):
+            raise ValueError("privacy_env requires a privacy_filter on XPU or CUDA")
+
+    def _validate_worker_options(self) -> None:
         is_ovms_llm = (
             self.backend == BackendType.openvino and self.model_type == ModelType.llm
         )
@@ -464,21 +479,14 @@ class ModelConfig(BaseModel):
         elif self.draft_model_vram_mb is not None and self.draft_model is None:
             raise ValueError("draft_model_vram_mb requires draft_model to be set")
 
-        if self.backend != BackendType.llamacpp:
-            if self.mmproj is not None:
-                raise ValueError("mmproj is only supported for backend=llamacpp")
+        if self.mmproj is not None and self.backend != BackendType.llamacpp:
+            raise ValueError("mmproj is only supported for backend=llamacpp")
 
-        if self.backend not in (
-            BackendType.llamacpp,
-            BackendType.neutronstar,
-            BackendType.openvino,
-            BackendType.strata,
-        ):
-            if self.extra_args:
-                raise ValueError(
-                    "extra_args is only supported for backend=llamacpp, "
-                    "backend=neutronstar, backend=strata, and backend=openvino"
-                )
+        if self.extra_args and self.backend == BackendType.privacy_filter:
+            raise ValueError(
+                "extra_args is only supported for backend=llamacpp, "
+                "backend=neutronstar, backend=ns_omni, backend=strata, and backend=openvino"
+            )
 
         if self.backend != BackendType.openvino and (
             self.ovms_binary is not None or self.ovms_env
@@ -487,11 +495,11 @@ class ModelConfig(BaseModel):
                 "ovms_binary and ovms_env are only supported for backend=openvino"
             )
 
-        if self.backend != BackendType.neutronstar and (
+        if self.backend not in NEUTRONSTAR_BACKENDS and (
             self.ns_max_seq is not None or self.ns_env
         ):
             raise ValueError(
-                "ns_max_seq and ns_env are only supported for backend=neutronstar"
+                "ns_max_seq and ns_env are only supported for backend=neutronstar or backend=ns_omni"
             )
 
         if self.backend != BackendType.strata and (
@@ -501,13 +509,17 @@ class ModelConfig(BaseModel):
                 "strata_config and strata_env are only supported for backend=strata"
             )
 
+    def _validate_memory(self) -> None:
         if self.lease is not None:
             if self.lane != Lane.big:
                 raise ValueError("lease is only supported for lane=big")
-            if self.lease == LeaseBackend.neutronstar and (
-                self.backend != BackendType.neutronstar
+            if (
+                self.lease == LeaseBackend.neutronstar
+                and self.backend not in NEUTRONSTAR_BACKENDS
             ):
-                raise ValueError("lease: neutronstar requires backend=neutronstar")
+                raise ValueError(
+                    "lease: neutronstar requires backend=neutronstar or backend=ns_omni"
+                )
             if self.model_type != ModelType.llm:
                 raise ValueError("lease is only supported for model_type=llm")
 
@@ -536,7 +548,9 @@ class ModelConfig(BaseModel):
             if not self.cpu_cores or any(c < 0 for c in self.cpu_cores):
                 raise ValueError("cpu_cores must be a non-empty list of core IDs")
 
-        return self
+    @property
+    def total_vram_mb(self) -> int:
+        return self.vram_mb + (self.draft_model_vram_mb or 0)
 
 
 class ServerConfig(BaseModel):
@@ -552,6 +566,7 @@ class BackendConfig(BaseModel):
     llamacpp_binary: str = "llama-server"
     ovms_binary: str = "ovms"
     neutronstar_binary: str = "ns-server"
+    ns_omni_binary: str = "ns-omni"
     strata_binary: str = "/opt/strata/run-server.sh"
 
     port_range_start: int = Field(default=9100, ge=1, le=65535)
@@ -572,7 +587,7 @@ class Settings(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     backend: BackendConfig = Field(default_factory=BackendConfig)
 
-    models_dir: Optional[Path] = None
+    models_dir: Path | None = None
     """Base directory for relative model paths."""
 
     total_vram_mb: int = Field(default=8192, gt=0)
@@ -704,8 +719,21 @@ class Settings(BaseModel):
     def expand_db_path(cls, v: object) -> Path:
         return Path(str(v)).expanduser()
 
-    def model_by_name(self, name: str) -> Optional[ModelConfig]:
-        return next((m for m in self.models if m.name == name), None)
+    # Each reload builds a fresh Settings instance. Never resolve public
+    # input against the physical index, even as a fallback.
+    @cached_property
+    def _physical_models(self) -> dict[str, ModelConfig]:
+        return {m.name: m for m in self.models}
+
+    @cached_property
+    def _public_models(self) -> dict[str, ModelConfig]:
+        return {m.public_name: m for m in self.models}
+
+    def model_by_name(self, name: str) -> ModelConfig | None:
+        return self._physical_models.get(name)
+
+    def model_by_public_name(self, name: str) -> ModelConfig | None:
+        return self._public_models.get(name)
 
 
 class _ConfigLoader(yaml.SafeLoader):
@@ -725,7 +753,7 @@ class _ConfigLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-def load_config(path: Optional[str | Path] = None) -> Settings:
+def load_config(path: str | Path | None = None) -> Settings:
     """Load and validate configuration from a YAML file.
 
     Resolution order: the ``path`` argument, ``DYNLLM_CONFIG``, then

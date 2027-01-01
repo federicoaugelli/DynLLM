@@ -5,11 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
-from dynllm.api.routes import _acquire_model, _finish_request
+from fastapi import HTTPException
+
+from dynllm.api.lifecycle import acquire_model, finish_request
 from dynllm.backends.privacy_filter import PrivacyFilterBackend
 from dynllm.core.chat import parse_json
-from dynllm.core.config import Settings
+from dynllm.core.config import ModelConfig, Settings
 from dynllm.core.gateway import GatewayError
 from dynllm.core.pseudonyms import Pseudonyms
 from dynllm.core.vram_manager import VRAMManager
@@ -179,6 +183,22 @@ async def _mask_body(
                 function["arguments"] = json.dumps(filtered, ensure_ascii=False)
 
 
+@asynccontextmanager
+async def privacy_filter(
+    model: ModelConfig, settings: Settings, vram: VRAMManager, state: StateManager
+) -> AsyncIterator[PrivacyFilterBackend]:
+    """Bound acquisition and classification together, including guardrail calls."""
+    async with asyncio.timeout(settings.privacy_timeout_seconds):
+        await acquire_model(model, vram)
+        try:
+            backend = vram.get_instance(model.name)
+            if not isinstance(backend, PrivacyFilterBackend):
+                raise HTTPException(503, "Privacy filter backend unavailable.")
+            yield backend
+        finally:
+            await finish_request(model.name, state, vram)
+
+
 async def filter_chat(
     body: dict,
     settings: Settings,
@@ -201,15 +221,8 @@ async def filter_chat(
         else None
     )
     try:
-        async with asyncio.timeout(settings.privacy_timeout_seconds):
-            await _acquire_model(model, vram)
-            try:
-                backend = vram.get_instance(model.name)
-                if not isinstance(backend, PrivacyFilterBackend):
-                    raise unavailable
-                await _mask_body(body, backend, substitutions)
-            finally:
-                await _finish_request(model.name, state, vram)
+        async with privacy_filter(model, settings, vram, state) as backend:
+            await _mask_body(body, backend, substitutions)
     except GatewayError:
         raise
     except Exception:

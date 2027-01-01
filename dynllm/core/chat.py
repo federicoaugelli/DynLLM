@@ -141,8 +141,8 @@ def prepare_chat(view: ClientView, raw: bytes) -> tuple[ChatRoute, dict]:
     return route, prepare_payload(route, body)
 
 
-def prepare_payload(route: ChatRoute, body: dict) -> dict:
-    """Normalize and validate a freshly parsed payload for its resolved route."""
+def _normalize(route: ChatRoute, body: dict) -> tuple[_Chat, dict, set[str]]:
+    """Keep caller overrides separate from server defaults for grant checks."""
 
     for alternate, key in (
         ("max_completion_tokens", "max_tokens"),
@@ -178,25 +178,18 @@ def prepare_payload(route: ChatRoute, body: dict) -> dict:
             key if key in _Chat.model_fields else None,
         ) from None
 
-    def require(capability: str, param: str | None = None):
-        if capability not in route.allow:
-            raise GatewayError(
-                403,
-                "capability_denied",
-                f"{capability} is not allowed.",
-                param or capability,
-            )
+    return chat, body, requested
 
+
+def _validate_controls(route: ChatRoute, chat: _Chat, requested: set[str]) -> None:
     if chat.store is True:
         raise GatewayError(
             400, "unsupported_store", "Stored completions are unavailable.", "store"
         )
-    if route.omit_store:
-        body.pop("store", None)
     if chat.stream:
-        require("streaming", "stream")
+        route.require("streaming", "stream")
     if "stream_options" in requested:
-        require("usage", "stream_options")
+        route.require("usage", "stream_options")
         if not chat.stream:
             raise GatewayError(
                 400,
@@ -208,7 +201,10 @@ def prepare_payload(route: ChatRoute, body: dict) -> dict:
         m.role == "tool" or m.tool_calls is not None or m.tool_call_id is not None
         for m in chat.messages
     ):
-        require("tools")
+        route.require("tools")
+
+
+def _validate_messages(route: ChatRoute, chat: _Chat) -> None:
     for message in chat.messages:
         if message.reasoning is not None or message.reasoning_content is not None:
             if message.role != "assistant" or (
@@ -220,7 +216,7 @@ def prepare_payload(route: ChatRoute, body: dict) -> dict:
                     "Expected one assistant reasoning field.",
                     "messages",
                 )
-            require("reasoning_history", "messages")
+            route.require("reasoning_history", "messages")
         if (
             (message.role == "tool") != bool(message.tool_call_id)
             or (message.tool_calls is not None and message.role != "assistant")
@@ -239,7 +235,10 @@ def prepare_payload(route: ChatRoute, body: dict) -> dict:
                 raise GatewayError(
                     400, "invalid_message", "Images require a user message.", "messages"
                 )
-            require("images", "messages")
+            route.require("images", "messages")
+
+
+def _validate_format_and_tool_choice(chat: _Chat) -> None:
     if chat.response_format and (
         (chat.response_format.type == "json_schema")
         != (chat.response_format.json_schema is not None)
@@ -259,28 +258,32 @@ def prepare_payload(route: ChatRoute, body: dict) -> dict:
             "Tool selection must reference a declared tool.",
             "tool_choice",
         )
-    if route.neutronstar:
-        for key in (
-            "frequency_penalty",
-            "presence_penalty",
-            "parallel_tool_calls",
-            "tool_choice",
-            "n",
-        ):
-            if key not in body:
-                continue
-            if (
-                (key == "n" and chat.n == 1)
-                or (key == "tool_choice" and chat.tool_choice == "auto")
-                or (key.endswith("_penalty") and body[key] == 0)
-            ):
-                body.pop(key)
-            else:
-                raise GatewayError(
-                    400, "unsupported_option", "Option unavailable on this target.", key
-                )
+
+
+# The engine implements only these neutral values. Nulls were already
+# dropped, so any explicit parallel_tool_calls setting is unsupported.
+_NS_NEUTRAL = {
+    "frequency_penalty": 0,
+    "presence_penalty": 0,
+    "parallel_tool_calls": None,
+    "tool_choice": "auto",
+    "n": 1,
+}
+
+
+def _adapt_neutronstar(body: dict) -> None:
+    for key, neutral in _NS_NEUTRAL.items():
+        if key in body and body.pop(key) != neutral:
+            raise GatewayError(
+                400, "unsupported_option", "Option unavailable on this target.", key
+            )
+
+
+def _apply_limits(
+    route: ChatRoute, chat: _Chat, body: dict, requested: set[str]
+) -> None:
     if "reasoning_effort" in requested:
-        require("reasoning", "reasoning_effort")
+        route.require("reasoning", "reasoning_effort")
         if chat.reasoning_effort not in route.supported_efforts:
             raise GatewayError(
                 400,
@@ -293,7 +296,7 @@ def prepare_payload(route: ChatRoute, body: dict) -> dict:
                 403, "capability_denied", "Reasoning level denied.", "reasoning_effort"
             )
     if "thinking_budget" in requested:
-        require("thinking_budget")
+        route.require("thinking_budget")
     if "thinking_budget" in body:
         if (
             chat.thinking_budget is None
@@ -312,4 +315,17 @@ def prepare_payload(route: ChatRoute, body: dict) -> dict:
         )
     if route.output_field != "max_tokens":
         body[route.output_field] = body.pop("max_tokens")
+
+
+def prepare_payload(route: ChatRoute, body: dict) -> dict:
+    """Validate the request and translate only the options the target needs."""
+    chat, body, requested = _normalize(route, body)
+    _validate_controls(route, chat, requested)
+    _validate_messages(route, chat)
+    _validate_format_and_tool_choice(chat)
+    if route.omit_store:
+        body.pop("store", None)
+    if route.neutronstar:
+        _adapt_neutronstar(body)
+    _apply_limits(route, chat, body, requested)
     return body

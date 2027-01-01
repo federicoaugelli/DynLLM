@@ -67,19 +67,22 @@ remote_models:
     provider: tokenplan
     context_window: 200000
     max_output_tokens: 16384
-    allow: [chat, streaming, tools, usage, reasoning_history]
+    allow: [chat, streaming, tools, usage, reasoning, reasoning_history]
+    reasoning_efforts: [high, max]
   - name: glm-5.4
     alias: pro
     provider: tokenplan
     context_window: 200000
     max_output_tokens: 16384
-    allow: [chat, streaming, tools, usage, reasoning_history]
+    allow: [chat, streaming, tools, usage, reasoning, reasoning_history]
+    reasoning_efforts: [low, high, max]
   - name: qwen4-max
     alias: max
     provider: tokenplan
     context_window: 200000
     max_output_tokens: 16384
-    allow: [chat, streaming, tools, usage, reasoning_history]
+    allow: [chat, streaming, tools, usage, reasoning, reasoning_history]
+    reasoning_efforts: [none, low, high, xhigh]
 
 aliases:
   nano: {target: lfm3-1.7b}
@@ -94,11 +97,11 @@ clients:
   laptop:
     credential_env: PI_LAPTOP_KEY
     aliases: [nano, mini, base, core, flash, pro, max, minicpm-ocr]
-    allow: [chat, streaming, tools, usage, reasoning_history, thinking_budget, images]
+    allow: [chat, streaming, tools, usage, reasoning, reasoning_history, thinking_budget, images]
   ct110:
     credential_env: PI_CT110_KEY
     aliases: [nano, mini, base, core, flash, pro, max]
-    allow: [chat, streaming, tools, usage, reasoning_history, thinking_budget]
+    allow: [chat, streaming, tools, usage, reasoning, reasoning_history, thinking_budget]
   automation:
     credential_env: PI_AUTOMATION_KEY
     aliases: [nano, mini, base, core, flash, pro, max]

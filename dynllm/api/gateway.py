@@ -10,15 +10,14 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import ValidationError
 
 from dynllm.api.chat_response import error_response
-from dynllm.api.gateway_runtime import Session
+from dynllm.api.gateway_runtime import Session, single_header
 from dynllm.api.privacy import filter_chat
 from dynllm.api.remote import RemoteChat
 from dynllm.api.routes import (
-    _api_version,
-    _proxy_model_request,
     chat_completions,
     list_models,
-    public_chat_response,
+    local_model_info,
+    proxy_chat,
 )
 from dynllm.api.schemas import (
     ChatCompletionRequest,
@@ -111,13 +110,22 @@ async def request_metrics(
     return JSONResponse(record, headers={"Cache-Control": "private, no-store"})
 
 
-@router.get("/v1/models")
-async def models(request: Request, response: Response) -> ModelsResponse:
+def _discovery(request: Request, response: Response):
     response.headers["Cache-Control"] = "private, no-store"
     gateway = request.state.gateway
     legacy = gateway.settings.legacy_local_api
     identity = gateway.authenticate(request, "chat", optional=legacy)
-    result = await list_models(gateway.settings) if legacy else ModelsResponse(data=[])
+    return gateway.settings, identity
+
+
+@router.get("/v1/models")
+async def models(request: Request, response: Response) -> ModelsResponse:
+    settings, identity = _discovery(request, response)
+    result = (
+        await list_models(request)
+        if settings.legacy_local_api
+        else ModelsResponse(data=[])
+    )
     if identity:
         result.data.extend(
             ModelObject(id=name) for name in identity.session.view.routes
@@ -127,10 +135,11 @@ async def models(request: Request, response: Response) -> ModelsResponse:
 
 @router.get("/v1/models/{model_id:path}")
 async def model(model_id: str, request: Request, response: Response) -> ModelObject:
-    visible = await models(request, response)
-    for entry in visible.data:
-        if entry.id == model_id:
-            return entry
+    settings, identity = _discovery(request, response)
+    if settings.legacy_local_api and (local := settings.model_by_public_name(model_id)):
+        return local_model_info(local)
+    if identity and model_id in identity.session.view.routes:
+        return ModelObject(id=model_id)
     raise GatewayError(404, "model_not_found", "Model is not available.", "model")
 
 
@@ -150,11 +159,26 @@ async def catalog(
     return JSONResponse(session.catalog(), headers=headers)
 
 
-def _header(request: Request, key: str) -> str | None:
-    values = request.headers.getlist(key)
-    if len(values) > 1:
-        raise GatewayError(400, "ambiguous_header", f"Duplicate {key} header.")
-    return values[0] if values else None
+async def _legacy_chat(request: Request, payload: dict) -> Response:
+    # Preserve local extensions (including OCR image input). Never fall
+    # back to this path after failing authentication for a cloud model.
+    if single_header(request, "X-DynLLM-Privacy") not in (None, "off"):
+        raise GatewayError(
+            400,
+            "privacy_unsupported",
+            "Legacy local chat does not support filtering.",
+        )
+    if single_header(request, "X-DynLLM-Revision") is not None:
+        raise GatewayError(
+            409, "stale_revision", "Local model is outside the gateway catalog."
+        )
+    try:
+        local = ChatCompletionRequest.model_validate(payload)
+    except ValidationError:
+        raise GatewayError(
+            400, "invalid_request", "Invalid local chat request."
+        ) from None
+    return await chat_completions(request, local)
 
 
 @router.post("/v1/chat/completions")
@@ -168,51 +192,27 @@ async def chat(request: Request) -> Response:
         stats.revision = identity.session.revision
         stats.owner = identity.session.metrics_id
     payload = parse_chat_body(await request.body()) if legacy else None
-    if legacy and any(
-        m.public_name == payload["model"] for m in gateway.settings.models
-    ):
-        # Preserve local extensions (including OCR image input). Never fall
-        # back to this path after failing authentication for a cloud model.
-        if _header(request, "X-DynLLM-Privacy") not in (None, "off"):
-            raise GatewayError(
-                400,
-                "privacy_unsupported",
-                "Legacy local chat does not support filtering.",
-            )
-        if _header(request, "X-DynLLM-Revision") is not None:
-            raise GatewayError(
-                409, "stale_revision", "Local model is outside the gateway catalog."
-            )
-        try:
-            local = ChatCompletionRequest.model_validate(payload)
-        except ValidationError:
-            raise GatewayError(
-                400, "invalid_request", "Invalid local chat request."
-            ) from None
-        return await chat_completions(
-            request, local, gateway.settings, state.vram_manager, state.state_manager
-        )
+    if legacy and gateway.settings.model_by_public_name(payload["model"]):
+        return await _legacy_chat(request, payload)
     if not identity:
         raise GatewayError(
             401, "invalid_api_key", "A valid bearer credential is required."
         )
     session = identity.session
-    revision = _header(request, "X-DynLLM-Revision")
-    if revision is not None and revision != session.revision:
-        raise GatewayError(409, "stale_revision", "Refresh the model catalog.")
+    session.check_revision(request)
     if payload is None:
         payload = parse_chat_body(await request.body())
     route = session.view.resolve(payload["model"])
     stats.alias = route.alias
     stats.location = "remote" if route.provider else "local"
-    stats.backend = (
-        "openai_compatible"
-        if route.provider
-        else gateway.settings.model_by_name(route.target).backend.value
-    )
+    if route.provider:
+        stats.backend = "openai_compatible"
+    else:
+        model = gateway.settings.model_by_name(route.target)
+        stats.backend = model.backend.value
     body = prepare_payload(route, payload)
     substitutions = None
-    if route.filter_required(_header(request, "X-DynLLM-Privacy")):
+    if route.filter_required(single_header(request, "X-DynLLM-Privacy")):
         started = monotonic()
         try:
             substitutions = await filter_chat(
@@ -229,14 +229,11 @@ async def chat(request: Request) -> Response:
             gateway.clients[route.provider], route.alias, body, substitutions
         )
 
-    model = gateway.settings.model_by_name(route.target)
     try:
-        response = await _proxy_model_request(
+        return await proxy_chat(
             request,
-            model_cfg=model,
-            state=state.state_manager,
-            vram=state.vram_manager,
-            path=f"{_api_version(model)}/chat/completions",
+            model,
+            alias=route.alias,
             stream=body.get("stream", False),
             body=json.dumps(body).encode(),
         )
@@ -250,4 +247,3 @@ async def chat(request: Request) -> Response:
         if exc.headers and "Retry-After" in exc.headers:
             response.headers["Retry-After"] = exc.headers["Retry-After"]
         return response
-    return public_chat_response(response, route.alias)
